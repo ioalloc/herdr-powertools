@@ -17,6 +17,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { readTextFile, exec, home, appHome, theme, settings, layout, run, checking, agents, shared, setShared, window as app } from "herdr";
 import { fromCache, codexLast, codexPick, sampledCodexWeek, widgetRows, widgetForecast, levelColor } from "./limits.js";
 import { WEEK_MS } from "./pace.js";
+import { agentOf } from "./agents.js";
 
 const CACHE = () => `${home()}/.claude/statusline/.usage-cache.json`;
 const COLLECT = () => `${appHome()}/mods/agent-usage/collect.mjs`;
@@ -39,9 +40,8 @@ done
 f=$(ls -1t "$@" | head -n 1)
 tail -c 524288 "$f" | grep '"rate_limits":{' | tail -n 8`;
 const MONO = () => settings()?.font_family ?? "JetBrains Mono";
-// The agents' own icons, in full color, from the app's home.
-export const ICON = { claude: "icons/claude.svg", codex: "icons/codex.svg" };
-export const agentIcon = (agent, size) => image(ICON[agent] ?? ICON.claude).w(size).h(size).flex_none();
+// An agent's own icon (agents.js), in full color, from the app's home.
+export const agentIcon = (agent, size) => image(agentOf(agent).icon).w(size).h(size).flex_none();
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -51,14 +51,14 @@ function find(node, id) {
 // The sidebar's rail goes by its width, as in spaces-sidebar.
 const sidebarWidth = () => find(layout(), "sidebar")?.size?.px ?? Infinity;
 
+// The dialog's Codex reading, from its snapshot: the weekly view and the window under a day.
 function snapshotCodex(s) {
   const w = s?.weeks?.codex;
-  const lx = s?.codex;
-  const sh = [lx?.primary, lx?.secondary].find((x) => x && x.pct != null && x.resets && x.windowMinutes && x.windowMinutes < 1440);
+  const sh = (s?.shorts ?? []).find((x) => x.agent === "codex" && x.pct != null && x.resets && x.windowMs < 86_400_000);
   return {
-    at: lx?.at ?? null,
+    at: w?.at ?? null,
     week: w && !w.none ? { pct: w.pct, resets: w.end, windowMs: WEEK_MS, samples: w.samples ?? [], at: w.at } : null,
-    short: sh ? { pct: sh.pct, resets: sh.resets, windowMs: sh.windowMinutes * 60_000 } : null,
+    short: sh ? { pct: sh.pct, resets: sh.resets, windowMs: sh.windowMs } : null,
   };
 }
 
@@ -136,7 +136,7 @@ export default class Glance {
   }
 
   updateShown(now) {
-    const shown = widgetRows(this.reading, this.codex, now);
+    const shown = widgetRows({ claude: this.reading, codex: this.codex }, now);
     const sig = JSON.stringify(shown);
     if (sig === this.sig) return false;
     this.sig = sig;

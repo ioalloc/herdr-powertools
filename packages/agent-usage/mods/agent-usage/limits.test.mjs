@@ -122,35 +122,37 @@ test('words for spans', () => {
 
 test('each widget row speaks for its own most urgent window', () => {
   const week = (pct) => ({ pct, resets, at: now });
-  const rows = L.widgetRows(week(100), { week: { ...week(70), samples: [[now - H, 60]] } }, now);
+  const rows = L.widgetRows({ claude: week(100), codex: { week: { ...week(70), samples: [[now - H, 60]] } } }, now);
   assert.deepEqual(rows.map((r) => [r.agent, r.words, r.rate]), [
     ['claude', 'dry until Sun 06:00', null],
     ['codex', L.short(L.limitBlock(70, resets, WEEK_MS, now), now), '10%/h'],
   ]);
   const five = { pct: 100, resets: now + 2 * H, windowMs: 5 * H };
-  const mixed = L.widgetRows({ ...week(20), at: now - 7 * H }, { week: week(20), short: five }, now);
+  const mixed = L.widgetRows({ claude: { ...week(20), at: now - 7 * H }, codex: { week: week(20), short: five } }, now);
   assert.match(mixed[0].words, /^as of /);
   assert.equal(mixed[1].label, 'Codex 5h');
   assert.equal(mixed[1].words, 'dry until today 13:00');
   assert.ok(!mixed[1].old);
-  assert.deepEqual(L.widgetRows(null, { week: week(20) }, now).map((r) => r.agent), ['codex']);
-  assert.deepEqual(L.widgetRows(week(20), null, now).map((r) => r.agent), ['claude']);
-  assert.deepEqual(L.widgetRows(null, { week: { pct: 70, resets: now } }, now), []);
+  assert.deepEqual(L.widgetRows({ claude: null, codex: { week: week(20) } }, now).map((r) => r.agent), ['codex']);
+  assert.deepEqual(L.widgetRows({ claude: week(20), codex: null }, now).map((r) => r.agent), ['claude']);
+  assert.deepEqual(L.widgetRows({ claude: null, codex: { week: { pct: 70, resets: now } } }, now), []);
+  const claudeFive = L.widgetRows({ claude: { ...week(10), fiveHour: { pct: 95, resets: now + H } } }, now);
+  assert.deepEqual(claudeFive.map((r) => [r.agent, r.label, r.weekly]), [['claude', 'Claude 5h', false]]);
 });
 
 test('the shared widget note previews either agent and restores its default on exit', () => {
   const week = (pct) => ({ pct, resets, at: now });
-  const dry = L.widgetRows(week(100), { week: week(20) }, now);
+  const dry = L.widgetRows({ claude: week(100), codex: { week: week(20) } }, now);
   assert.equal(L.widgetForecast(dry, null), dry[0]);
   assert.equal(L.widgetForecast(dry, 'codex'), dry[1]);
   assert.equal(L.widgetForecast(dry, 'claude'), dry[0]);
-  const reversed = L.widgetRows(week(20), { week: week(100) }, now);
+  const reversed = L.widgetRows({ claude: week(20), codex: { week: week(100) } }, now);
   assert.equal(L.widgetForecast(reversed, null), reversed[1]);
-  const calm = L.widgetRows(week(20), { week: week(5) }, now);
+  const calm = L.widgetRows({ claude: week(20), codex: { week: week(5) } }, now);
   assert.equal(L.widgetForecast(calm, null).words, 'both will last');
   assert.equal(L.widgetForecast(calm, 'codex'), calm[1]);
   assert.equal(L.widgetForecast(calm, null).words, 'both will last');
-  const single = L.widgetRows(null, { week: week(100) }, now);
+  const single = L.widgetRows({ claude: null, codex: { week: week(100) } }, now);
   assert.equal(L.widgetForecast(single, 'claude'), single[0]);
 });
 

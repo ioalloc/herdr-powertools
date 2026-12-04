@@ -2,7 +2,7 @@
 // What the dashboard works out, on a small made-up answer of collect.mjs from two machines.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { prepare, weekView, rangeView, yearView, modelName, dayString, burning, tokens, weekSpan, SCRATCH_KEY } from './reduce.js';
+import { prepare, weekView, shortWindows, rangeView, yearView, modelName, dayString, burning, tokens, weekSpan, SCRATCH_KEY } from './reduce.js';
 
 const H = 3_600_000;
 const now = new Date(2026, 10, 24, 18, 30).getTime(); // Tue 24 Nov, 18:30 local
@@ -51,8 +51,8 @@ const there = {
 const data = prepare([{ machine: null, doc: here }, { machine: 'server', doc: there }], now);
 
 test('the freshest limit reading wins, from any machine', () => {
-  assert.equal(data.claude.week.pct, 40);
-  assert.equal(data.codex.plan, 'pro');
+  assert.equal(data.limits.claude.week.pct, 40);
+  assert.equal(data.limits.codex.plan, 'pro');
 });
 
 test('scratch folders are one project; a name two machines share gets the machine', () => {
@@ -77,8 +77,21 @@ test('the week: the used band ends at the limit, the even pace runs 0 to 100', (
   for (let i = 1; i < w.projection.length; i++) assert.ok(w.projection[i][1] >= w.projection[i - 1][1]);
 });
 
+test('the limits under a week, in the agents\' order, each with its weekly limit', () => {
+  // Codex's weekly window and a five hours without a reset are no short window.
+  assert.deepEqual(shortWindows(data), []);
+  const limits = {
+    claude: { ...here.limits.claude, fiveHour: { pct: 77, resets: now + H } },
+    codex: { ...here.limits.codex, secondary: { pct: 41, windowMinutes: 300, resets: now + 2 * H } },
+  };
+  assert.deepEqual(shortWindows({ limits }), [
+    { id: 'claude-300', agent: 'claude', limit: 'claude', pct: 77, resets: now + H, windowMs: 5 * H },
+    { id: 'codex-300', agent: 'codex', limit: 'codex', pct: 41, resets: now + 2 * H, windowMs: 5 * H },
+  ]);
+});
+
 test('no reading: the week says so and still ranks its projects', () => {
-  const w = weekView({ ...data, claude: null }, now);
+  const w = weekView({ ...data, limits: { ...data.limits, claude: null } }, now);
   assert.equal(w.none, true);
   assert.equal(w.top[0], '\n/fixtures/u/a');
 });
@@ -100,11 +113,13 @@ test('ranges: tokens, dollars, filter, machines, models, subagents', () => {
   assert.deepEqual(week.biggest.map((s) => s.title), ['Milestone build', null]);
   assert.equal(rangeView(data, 'day', null, now, claims).biggest.length, 1);
   assert.equal(rangeView(data, 'week', '\n/fixtures/u/b', now, claims).biggest.length, 1);
-  assert.deepEqual([week.cgroup.T, week.xgroup.T, week.cgroup.cost], [600, 70, 60]);
-  assert.equal(week.codex[0].name, 'GPT-5.1 Codex Mini');
-  assert.equal(week.codex[0].priced, false);
-  assert.equal(week.claude[0].priced, true);
-  assert.ok(Math.abs(week.claude[0].share + week.codex[0].share - 1) < 1e-9); // one unit, both agents
+  const [cg, xg] = week.models;
+  assert.deepEqual(week.models.map((g) => g.agent), ['claude', 'codex']);
+  assert.deepEqual([cg.T, xg.T, cg.cost], [600, 70, 60]);
+  assert.equal(xg.list[0].name, 'GPT-5.1 Codex Mini');
+  assert.equal(xg.list[0].priced, false);
+  assert.equal(cg.list[0].priced, true);
+  assert.ok(Math.abs(cg.list[0].share + xg.list[0].share - 1) < 1e-9); // one unit, both agents
   assert.ok(week.sparks['\n/fixtures/u/a'].length === 7);
   assert.equal(week.sub, 100 / 670);
   const only = rangeView(data, 'week', '\n/fixtures/u/b', now, claims);
@@ -231,7 +246,7 @@ test('Codex\'s week: its own trail, its estimate as the weight, its earlier week
   // No cost at all: by tokens.
   const free = prepare([{ machine: null, doc: { ...here, rows: rows.map((r) => ({ ...r, cost: null })) } }], now);
   assert.deepEqual(weekView(free, now, 'codex').top, ['\n/fixtures/u/d', '\n/fixtures/u/c']);
-  assert.equal(weekView({ ...d, codex: null }, now, 'codex').none, true);
+  assert.equal(weekView({ ...d, limits: { ...d.limits, codex: null } }, now, 'codex').none, true);
 });
 
 test('recent: one entry a project and agent, merged across machines and into Other folders', () => {
@@ -288,7 +303,7 @@ test('tokens: input, output, cache write, cache read, for the range, a bar, a pr
   const d = prepare([{ machine: null, doc }], now);
   const v = rangeView(d, 'week', null, now, []);
   assert.deepEqual(v.tokens, [15, 26, 30, 470]);
-  assert.deepEqual([v.cgroup.T, v.xgroup.T], [460, 81]);
+  assert.deepEqual(v.models.map((g) => g.T), [460, 81]);
   assert.deepEqual(v.bars[6].tok, [15, 26, 30, 470]);
   assert.deepEqual(v.projects.find((p) => p.key === '\n/fixtures/u/b').tok, [5, 6, 0, 70]);
   assert.deepEqual(rangeView(d, 'week', '\n/fixtures/u/a', now, []).tokens, [10, 20, 30, 400]);

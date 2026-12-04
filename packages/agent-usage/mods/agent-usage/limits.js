@@ -10,6 +10,7 @@
 //   short()      the sidebar widget's few words
 
 import { pace, verdict as gauge, burn, BURN_KEEP_MS, usableMsBetween, formatBudget, formatRate, WEEK_MS, HOUR_MS, USABLE_DAY_MS, localMidnight } from "./pace.js";
+import { AGENTS } from "./agents.js";
 
 const DAY_MS = 86_400_000;
 export const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -239,29 +240,38 @@ export function short(b, now) {
   return `heading for ${Math.round(p?.projected ?? b.pct)}%`;
 }
 
-// One forecast per agent in sidebar order. Each speaks for that agent's most urgent window.
-export function widgetRows(claude, codex, now) {
-  const old = claude?.at != null && now - claude.at > 6 * HOUR_MS;
+// An agent's windows in the widget, its week first: [reading, window ms]. A reading is the
+// shape glance.js keeps for that agent: Claude's is its week, with `fiveHour`; Codex's is
+// { week, short }.
+const WIDGET_WINDOWS = {
+  claude: (r) => [[r, WEEK_MS], [r?.fiveHour, 5 * HOUR_MS]],
+  codex: (r) => [[r?.week, WEEK_MS], [r?.short, r?.short?.windowMs]],
+};
+const windowsOf = (agent, r) => (r ? (WIDGET_WINDOWS[agent]?.(r) ?? []) : []);
+
+// One forecast per agent in sidebar order (agents.js), each for that agent's most urgent window.
+// `readings`: { <agent>: its reading } (WIDGET_WINDOWS). A reading from a statusline's file
+// (`cache`) more than six hours old says when it was read instead.
+export function widgetRows(readings, now) {
   const blocks = [];
-  const add = (agent, label, x, windowMs) => {
-    const b = x ? limitBlock(x.pct, x.resets, windowMs, now) : null;
-    if (b) blocks.push({ agent, label, weekly: windowMs === WEEK_MS, b });
-  };
-  add("claude", "Claude", claude, WEEK_MS);
-  add("claude", "Claude 5h", claude?.fiveHour, 5 * HOUR_MS);
-  add("codex", "Codex", codex?.week, WEEK_MS);
-  if (codex?.short) add("codex", `Codex ${dur(codex.short.windowMs)}`, codex.short, codex.short.windowMs);
+  for (const a of AGENTS) {
+    for (const [x, windowMs] of windowsOf(a.id, readings?.[a.id])) {
+      const b = x && windowMs ? limitBlock(x.pct, x.resets, windowMs, now) : null;
+      if (b) blocks.push({ agent: a.id, label: windowMs === WEEK_MS ? a.name : `${a.name} ${dur(windowMs)}`, weekly: windowMs === WEEK_MS, b });
+    }
+  }
   const ranked = byDanger(blocks, (x) => x.b);
   const rows = [];
-  for (const agent of ["claude", "codex"]) {
-    const worst = ranked.find((x) => x.agent === agent);
+  for (const a of AGENTS) {
+    const worst = ranked.find((x) => x.agent === a.id);
     if (!worst) continue;
     const { label, weekly, b } = worst;
-    const stale = agent === "claude" && old;
-    const reading = agent === "claude" ? claude : codex?.week;
-    const bu = weekly && !stale ? burn(reading, reading.at ?? now, now) : null;
-    const words = stale ? `as of ${WEEKDAYS[new Date(claude.at).getDay()]} ${clock(claude.at)}` : short(b, now);
-    rows.push({ agent, label, weekly, primary: worst === ranked[0], pct: Math.round(b.pct), even: Math.round(b.even * 2) / 2,
+    const r = readings[a.id];
+    const stale = a.cache && r?.at != null && now - r.at > 6 * HOUR_MS;
+    const week = windowsOf(a.id, r)[0]?.[0];
+    const bu = weekly && !stale ? burn(week, week.at ?? now, now) : null;
+    const words = stale ? `as of ${WEEKDAYS[new Date(r.at).getDay()]} ${clock(r.at)}` : short(b, now);
+    rows.push({ agent: a.id, label, weekly, primary: worst === ranked[0], pct: Math.round(b.pct), even: Math.round(b.even * 2) / 2,
       level: b.level, old: stale, words, rate: bu ? `${formatRate(bu.perHour)}%/h` : null });
   }
   return rows;
@@ -271,8 +281,8 @@ export function widgetRows(claude, codex, now) {
 export function widgetForecast(rows, hoveredAgent) {
   const hovered = rows.find((r) => r.agent === hoveredAgent);
   if (hovered) return hovered;
-  if (rows.length === 2 && rows.every((r) => !r.old && r.level === "ok" && !r.rate)) {
-    return { agent: null, level: "ok", words: "both will last" };
+  if (rows.length >= 2 && rows.every((r) => !r.old && r.level === "ok" && !r.rate)) {
+    return { agent: null, level: "ok", words: rows.length === 2 ? "both will last" : "all will last" };
   }
   return rows.find((r) => r.primary);
 }

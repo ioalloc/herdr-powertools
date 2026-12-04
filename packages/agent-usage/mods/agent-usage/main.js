@@ -11,13 +11,17 @@
 //   relink()    which projects are open spaces: by the live folders of their panes only
 //   palette()   one color a project, the same everywhere on the page
 //   reading()   the verdict, the rulers (one per limit) and the limit in focus
-//   headline()  one weekly forecast per agent
+//   headline()  one forecast per weekly limit
 //   rulers(), ruler(): one budget ruler a limit, all alike
 //   fit()       the layout for the dialog's size: charts side by side or tabbed, three lower
 //               columns or two, the year in one row or two, and the heights
-//   charts()    one column per weekly limit (Claude, then Codex), or one with a switch when
-//               narrow: week() is the time chart, chartShapes() makes its shapes once per data
-//               version, agent and size; side() is that agent's Burning now and what 1% costs
+//   charts()    one column per weekly limit with a reading, or one with a switch when narrow:
+//               week() is the time chart, chartShapes() makes its shapes once per data
+//               version, limit and size; side() is its agent's Burning now and what 1% costs
+//
+// The agents and their weekly limits are agents.js's tables (AGENTS, LIMITS), drawn in their
+// order: Claude, then Codex. A weekly view, a chart, a ruler and a forecast are a limit's (its
+// LIMITS id); Burning now, the model groups and a Herdr agent's kind are an agent's.
 //   toolbar()   the range tabs and the range's figures
 //   projects(), middle() (bars, biggest sessions), models() and machines(): the model groups
 //               and a machine with containers fold (folds); the Machines heading does not
@@ -35,7 +39,8 @@
 import { View, div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { exec, readTextFile, writeTextFile, home, appHome, checking, machines, spaces, panes, agents, theme, settings, shared, setShared, run, props, nextCommand, openOverlay, closeOverlay, window as app } from "herdr";
-import { prepare, weekView, rangeView, yearView, burning, tokens, weekSpan, RANGES, WEEKDAYS, MONTHS, SCRATCH_KEY, YEAR_WEEKS, COLORS, TOP, shiftDay } from "./reduce.js";
+import { prepare, weekView, shortWindows, rangeView, yearView, burning, tokens, weekSpan, RANGES, WEEKDAYS, MONTHS, SCRATCH_KEY, YEAR_WEEKS, COLORS, TOP, shiftDay } from "./reduce.js";
+import { AGENTS, LIMITS, agentOf, limitOf, herdrAgent } from "./agents.js";
 import { HOUR_MS, localMidnight, nextLocalMidnight, usableStart, WEEK_MS, evenAt } from "./pace.js";
 import { verdict, limitBlock, paceWords, levelColor, dayWord, clock, dur, dryAt, byDanger, shortWhen as whenShort } from "./limits.js";
 import Glance, { agentIcon, publishLimits } from "./glance.js";
@@ -43,7 +48,7 @@ import * as alias from "./alias.js";
 
 const HERE = () => `${appHome()}/mods/agent-usage`;
 const SNAPSHOT = () => `${home()}/.local/state/herdr-usage/view.json`;
-const SNAPSHOT_V = 6;
+const SNAPSHOT_V = 7;
 const collectDevcontainers = () => shared("agent-usage.collectDevcontainers") !== false;
 const SETTINGS_MOD = "powertools-settings";
 const SPINNER = "mods/workspace-chrome/spinner.svg";
@@ -53,7 +58,8 @@ const EVERY = 5 * 60_000;
 const EVERY_BUSY = 2 * 60_000;
 const TICK = 30_000;
 const COLLECT_TIMEOUT = 120_000;
-// A Claude reading older than this says its time; older than STALE_DIM it is drawn dim.
+// A reading from a statusline's file (an agent's `cache`) older than this says its time; older
+// than STALE_DIM it is drawn dim.
 const STALE_SAY = 30 * 60_000;
 const STALE_DIM = 6 * HOUR_MS;
 // The projects listed before "N more".
@@ -138,7 +144,6 @@ function share(f) {
 }
 const PLANS = { prolite: "Pro Lite", pro: "Pro", plus: "Plus", team: "Team", business: "Business", enterprise: "Enterprise", edu: "Edu", free: "Free" };
 const plan = (p) => (p ? PLANS[p] ?? p[0].toUpperCase() + p.slice(1) : null);
-const AGENTS = { claude: "Claude", codex: "Codex" };
 // About how wide a text is, px, in the UI font at `size`.
 const textW = (s, size) => s.length * size * 0.56;
 // A color with its alpha multiplied: "#rrggbb" or "#rrggbbaa".
@@ -158,8 +163,6 @@ function niceStep(most) {
 // The level a week ended at: under 85 spare, 85 to 99 tight, 100 dry.
 const endLevel = (pct) => (pct >= 100 ? "out" : pct >= 85 ? "tight" : "ok");
 const pulse = { from: 0.35, to: 1, period: 1600 };
-// A Herdr agent that is Codex: its program's key, or the app it reports.
-const isCodex = (a) => a.program?.key === "codex" || /codex/i.test(a.app ?? "");
 
 // A rectangle w by h, its right corners cut by `cut` (a hatch that reaches the track's end).
 function rect(w, h, cut) {
@@ -218,7 +221,7 @@ export default class Usage extends View {
     this.modelsScroll = ScrollHandle.new();
     this.range = "week";
     this.filter = null;
-    this.focus = null;      // the weekly limit the chart shows: "claude", "codex", or null (the one most in danger)
+    this.focus = null;      // the weekly limit the chart shows: a LIMITS id, or null (the one most in danger)
     this.snap = null;       // what is shown: see collect()
     this.data = null;       // the rows of the last collection, for filters; never drawn
     this.cache = new Map(); // `${range}|${filter}` → rangeView, for this.data
@@ -229,7 +232,7 @@ export default class Usage extends View {
     this.shapes = new Map();
     this.wanted = new Map();
     this.building = false;
-    this.sizes = {};        // each agent's chart size, px at zoom 1
+    this.sizes = {};        // each weekly limit's chart size, px at zoom 1
     this.dims = null;       // the dialog's size, px at zoom 1 (fit())
     this.folds = {};        // the folded model groups and machines, by id: kept in the snapshot's file
     this.rulerW = null;     // a ruler's bar width, px at zoom 1
@@ -238,13 +241,13 @@ export default class Usage extends View {
     this.paint = null;      // palette(): { key, colors }
     this.busy = false;
     this.failed = null;
-    this.hoverAt = null;    // a time on a chart, of hoverAgent's
-    this.hoverAgent = null;
+    this.hoverAt = null;    // a time on a chart, of hoverLimit's
+    this.hoverLimit = null;
     this.hoverBar = null;   // an index in the range's bars
     this.hoverProject = null;
     this.hoverRuler = null; // the ruler whose segment is under the pointer
     this.hoverDay = null;   // an index in the calendar
-    this.hoverWeek = null;  // an earlier week under the pointer: { agent, resets, peak }
+    this.hoverWeek = null;  // an earlier week under the pointer: { limit, resets, peak }
     this.open = false;      // the projects list shows all of them
     this.rise = "wait";     // the bars' one rise: wait, start, go, done
     this.lastCollect = 0;
@@ -269,7 +272,7 @@ export default class Usage extends View {
         // Not bound: a range, the names or a limit chosen from a shell, for a look at them.
         else if (RANGES.some((r) => r.id === c)) this.range = c;
         else if (c === "names") this.flipNames();
-        else if (c === "claude" || c === "codex") this.focus = c;
+        else if (LIMITS.some((l) => l.id === c)) this.focus = c;
         cx.notify();
       }
     });
@@ -290,8 +293,9 @@ export default class Usage extends View {
       const text = await readTextFile(SNAPSHOT());
       this.snapText = text;
       const s = text ? JSON.parse(text) : null;
+      // The folds are kept since v6 under the same ids, across the snapshot's later shapes.
+      if (s?.v >= 6) this.folds = this.cleanFolds(s.folds);
       if (s?.v !== SNAPSHOT_V || !s.weeks || !s.ranges) return;
-      this.folds = this.cleanFolds(s.folds);
       this.localTz = s.tz;
       // Older snapshots include containers by default. Don't flash stale totals or warnings
       // from the other setting while the first collection runs.
@@ -366,11 +370,12 @@ export default class Usage extends View {
       const now = Date.now();
       const data = prepare(docs, now);
       await cx.sleep(0);
-      // One view per agent with a weekly limit; the colors are claimed by the limit most in
-      // danger first, then by the others' top projects: those that ate a point or more of it
-      // (a limit at 1% would otherwise take colors from the range's biggest projects).
-      const weeks = { claude: weekView(data, now, "claude") };
-      if (data.codex) weeks.codex = weekView(data, now, "codex");
+      // One view per weekly limit whose agent has limits; the first limit always has one, as
+      // its "no reading" stands for all. The colors are claimed by the limit most in danger
+      // first, then by the others' top projects: those that ate a point or more of it (a limit
+      // at 1% would otherwise take colors from the range's biggest projects).
+      const weeks = {};
+      for (const l of LIMITS) if (l === LIMITS[0] || data.limits[l.agent]) weeks[l.id] = weekView(data, now, l.id);
       await cx.sleep(0);
       const order = byDanger(Object.values(weeks).map((w) => ({ w, block: w.none ? null : limitBlock(w.pct, w.end, WEEK_MS, now) })));
       const claims = [];
@@ -393,10 +398,12 @@ export default class Usage extends View {
       // `took`: how long this collection's steps took, and the slowest draw since the dialog
       // opened, in ms. Only read by people.
       const took = { run: tRun - t0, parse: tParse - tRun, reduce: tReduce - tParse, rows: data.rows.length, render: this.drawMost };
-      const lx = data.codex;
+      // Each agent's plan, when its limits name one (Codex's).
+      const plans = {};
+      for (const a of AGENTS) if (data.limits[a.id]?.plan) plans[a.id] = data.limits[a.id].plan;
       const snap = {
         v: SNAPSHOT_V, at: now, tz: data.tz, collectDevcontainers: withDevcontainers, weeks, claims,
-        codex: lx ? { at: lx.at, plan: lx.plan ?? null, primary: lx.primary ?? null, secondary: lx.secondary ?? null } : null,
+        shorts: shortWindows(data), plans,
         ranges, year, projects, machines: status,
         blocked: data.blocked, docker: data.docker, hasTop: data.top.length > 0, recent: burn, took, folds: this.folds,
       };
@@ -622,30 +629,25 @@ export default class Usage extends View {
     const s = this.snap;
     const now = s?.at ?? Date.now();
     const weeks = s?.weeks ?? {};
-    const lx = s?.codex;
     const verdicts = [];
     const rulers = [];
-    for (const agent of ["claude", "codex"]) {
-      const w = weeks[agent];
+    // A ruler: `limit` is the weekly limit a click on it shows, `agent` whose icon it draws.
+    for (const l of LIMITS) {
+      const w = weeks[l.id];
       if (!w || w.none) continue;
       const b = limitBlock(w.pct, w.end, WEEK_MS, now);
       if (!b) continue;
-      verdicts.push({ agent, level: b.level, ...verdict(AGENTS[agent], b, w.burst, now) });
-      rulers.push({ id: `${agent}-week`, agent, week: true, name: `${AGENTS[agent]} week`, plan: agent === "codex" ? plan(lx?.plan) : null, block: b, view: w });
+      verdicts.push({ limit: l.id, agent: l.agent, level: b.level, ...verdict(l.name, b, w.burst, now) });
+      rulers.push({ id: `${l.id}-week`, limit: l.id, agent: l.agent, week: true, name: `${l.name} week`, plan: plan(s?.plans?.[l.agent]), block: b, view: w });
     }
     // The shorter windows, when there is a reading of one.
-    const fh = weeks.claude?.fiveHour;
-    if (fh && fh.pct != null && fh.resets) {
-      const b = limitBlock(fh.pct, fh.resets, 5 * HOUR_MS, now);
-      if (b) rulers.push({ id: "claude-5h", agent: "claude", week: false, name: "Claude 5 hours", plan: null, block: b, windowMs: 5 * HOUR_MS });
-    }
-    for (const x of [lx?.primary, lx?.secondary]) {
-      if (!x || x.pct == null || !x.resets || !x.windowMinutes || x.windowMinutes >= 10080) continue;
-      const b = limitBlock(x.pct, x.resets, x.windowMinutes * 60_000, now);
-      if (b) rulers.push({ id: `codex-${x.windowMinutes}`, agent: "codex", week: false, name: x.windowMinutes === 300 ? "Codex 5 hours" : `Codex ${dur(x.windowMinutes * 60_000)}`, plan: null, block: b, windowMs: x.windowMinutes * 60_000 });
+    for (const x of s?.shorts ?? []) {
+      const b = limitBlock(x.pct, x.resets, x.windowMs, now);
+      const name = agentOf(x.agent).name;
+      if (b) rulers.push({ id: x.id, limit: x.limit, agent: x.agent, week: false, name: x.windowMs === 5 * HOUR_MS ? `${name} 5 hours` : `${name} ${dur(x.windowMs)}`, plan: null, block: b, windowMs: x.windowMs });
     }
     const weekly = rulers.filter((r) => r.week);
-    const worst = byDanger(weekly)[0]?.agent ?? Object.keys(weeks)[0] ?? "claude";
+    const worst = byDanger(weekly)[0]?.limit ?? Object.keys(weeks)[0] ?? LIMITS[0].id;
     this.memo = { key, verdicts, rulers, worst };
     return this.memo;
   }
@@ -657,8 +659,10 @@ export default class Usage extends View {
     return this.reading().worst;
   }
 
-  // How old Claude's reading is, in ms (null without one).
-  age() { const at = this.snap?.weeks?.claude?.at; return at ? Date.now() - at : null; }
+  // How old an agent's reading is, in ms, when a statusline's file gives it (an agent's
+  // `cache`); null without one, or for an agent whose readings come with its replies.
+  readAt(agent) { return agentOf(agent).cache ? this.snap?.weeks?.[LIMITS.find((l) => l.agent === agent)?.id]?.at ?? null : null; }
+  age(agent) { const at = this.readAt(agent); return at ? Date.now() - at : null; }
 
   // ---------------------------------------------------------------- header
 
@@ -704,7 +708,7 @@ export default class Usage extends View {
       .px(PAD).pt(6).pb(10).gap(lay.stackNotes ? 8 : CHART_GAP);
     const size = lay.stackNotes ? 19 : lay.W >= 1100 ? HEADLINE : 22;
     const draw = (v) => {
-      const stale = v.agent === "claude" && (this.age() ?? 0) > STALE_DIM;
+      const stale = (this.age(v.agent) ?? 0) > STALE_DIM;
       const note = h_flex().min_w(0).gap(10)
         .child(div().w(3).flex_none().self_stretch().rounded(1.5).bg(stale ? t.dim : levelColor(v.level, t)))
         .child(v_flex().flex_1().min_w(0).gap(3)
@@ -728,7 +732,7 @@ export default class Usage extends View {
     if (!this.snap) return el;
     const { rulers } = this.reading();
     if (!rulers.length) {
-      const w = this.snap.weeks?.claude;
+      const w = this.snap.weeks?.[LIMITS[0].id];
       return el.child(div().h(NAME_H).text_size(BODY).text_color(t.muted)
         .child(w?.stale ? `No reading since the reset ${when(w.stale, Date.now())}.` : "No limit reading yet."));
     }
@@ -742,9 +746,9 @@ export default class Usage extends View {
     const b = r.block;
     const now = this.snap.at;
     const W = this.rulerW;
-    const age = this.age();
-    const stale = r.agent === "claude" && age !== null && age > STALE_SAY;
-    const dim = r.agent === "claude" && age !== null && age > STALE_DIM;
+    const age = this.age(r.agent);
+    const stale = age !== null && age > STALE_SAY;
+    const dim = age !== null && age > STALE_DIM;
     const p = b.pace;
     const tone = levelColor(b.level, t);
     const out = p?.state === "out";
@@ -756,7 +760,7 @@ export default class Usage extends View {
       .when(Boolean(r.plan), (d) => d.child(div().text_size(BODY).text_color(t.dim).child(r.plan)))
       .child(div().flex_1());
     if (stale) {
-      const at = this.snap.weeks.claude.at;
+      const at = this.readAt(r.agent);
       row1.child(div().text_size(LABEL).text_color(t.dim).child(`at ${Date.now() - at > 86_400_000 ? `${short(at)} ` : ""}${clock(at)}`));
     }
     row1.child(div().text_size(BODY).text_color(dim ? t.dim : t.muted).child(out ? "dry" : paceWords(b)));
@@ -772,7 +776,7 @@ export default class Usage extends View {
     if (endWords && !endInside && W) row1.child(div().text_size(BODY).text_color(t.muted).child(endWords));
     row1.child(div().text_size(BODY).text_color(dim ? t.dim : t.muted).child(out ? `until ${whenShort(b.resets, now)}` : `resets ${whenShort(b.resets, now)}`));
     const el = v_flex().id(`usage-ruler-${r.id}`).flex_none().cursor_pointer()
-      .on_click((_e, cx) => { this.focus = r.agent; cx.notify(); })
+      .on_click((_e, cx) => { this.focus = r.limit; cx.notify(); })
       .child(row1);
     if (!W) return el.child(div().h(BAR_H + TICKS_H));
     // Row 2: the bar.
@@ -958,24 +962,25 @@ export default class Usage extends View {
     };
   }
 
-  // The weekly limits with a reading, Claude first.
+  // The weekly limits with a reading (their LIMITS ids), in the table's order.
   weekly() {
     const w = this.snap?.weeks ?? {};
-    return ["claude", "codex"].filter((a) => w[a] && !w[a].none);
+    return LIMITS.map((l) => l.id).filter((id) => w[id] && !w[id].none);
   }
 
   // The switch of the weekly limits, when the charts take turns (narrow).
   switcher(t) {
     const el = h_flex().gap(16).items_center().text_size(BODY);
     const f = this.focused();
-    for (const agent of this.weekly()) {
-      const on = agent === f;
-      el.child(h_flex().id(`usage-focus-${agent}`).gap(7).items_center().cursor_pointer().text_color(on ? t.foreground : t.muted)
+    for (const id of this.weekly()) {
+      const on = id === f;
+      const l = limitOf(id);
+      el.child(h_flex().id(`usage-focus-${id}`).gap(7).items_center().cursor_pointer().text_color(on ? t.foreground : t.muted)
         .when(on, (d) => d.font_semibold())
         .when(!on, (d) => d.hover((st) => st.text_color(t.foreground)))
-        .on_click((_e, cx) => { this.focus = agent; cx.notify(); })
-        .child(agentIcon(agent, 14))
-        .child(div().child(`${AGENTS[agent]} week`)));
+        .on_click((_e, cx) => { this.focus = id; cx.notify(); })
+        .child(agentIcon(l.agent, 14))
+        .child(div().child(`${l.name} week`)));
     }
     return el;
   }
@@ -994,40 +999,41 @@ export default class Usage extends View {
     if (!s) return row.h(h).child(this.note(t, this.failed ? "" : "Reading transcripts…"));
     const list = this.weekly();
     if (!list.length) {
-      const w = s.weeks?.claude;
+      const w = s.weeks?.[LIMITS[0].id];
       return row.h(h).child(this.note(t, w?.stale ? `No reading since the reset ${when(w.stale, Date.now())}.` : "No weekly reading yet."));
     }
     const shown = lay.wide ? list : [list.includes(this.focused()) ? this.focused() : list[0]];
     const tabs = !lay.wide && list.length > 1;
-    shown.forEach((agent, i) => row.child(this.column(t, agent, lay, tabs, i === shown.length - 1)));
+    shown.forEach((id, i) => row.child(this.column(t, id, lay, tabs, i === shown.length - 1)));
     return row;
   }
 
   // One weekly limit: its title (or the switch), its chart, its Burning now. `last`: the column
   // at the right, which carries the note on the nights.
-  column(t, agent, lay, tabs, last) {
+  column(t, id, lay, tabs, last) {
+    const l = limitOf(id);
     const title = h_flex().flex_none().h(CHART_TITLE).mb(6).gap(8).items_center()
       .child(tabs ? this.switcher(t) : h_flex().gap(7).items_center().text_size(BODY).font_semibold()
-        .child(agentIcon(agent, 14)).child(div().child(`${AGENTS[agent]} week`)))
+        .child(agentIcon(l.agent, 14)).child(div().child(`${l.name} week`)))
       .child(div().flex_1());
     if (last) title.child(div().text_size(LABEL).text_color(t.dim).whitespace_nowrap().child("shaded: 00–08, not counted"));
     return v_flex().flex_1().min_w(0)
       .child(title)
-      .child(this.week(t, agent, lay.chart))
-      .child(this.side(t, agent, lay.burn));
+      .child(this.week(t, id, lay.chart))
+      .child(this.side(t, id, lay.burn));
   }
 
-  // An agent's weekly chart, `height` px tall and as wide as its column.
-  week(t, agent, height) {
-    const box = div().id(`usage-chart-${agent}`).w_full().h(height).flex_none().relative()
+  // A weekly limit's chart, `height` px tall and as wide as its column.
+  week(t, id, height) {
+    const box = div().id(`usage-chart-${id}`).w_full().h(height).flex_none().relative()
       .on_size_change((size, cx) => {
         const z = this.zoom();
-        const was = this.sizes[agent];
+        const was = this.sizes[id];
         const next = { width: size.width / z, height: size.height / z };
-        if (!was || Math.abs(was.width - next.width) > 0.5 || Math.abs(was.height - next.height) > 0.5) { this.sizes[agent] = next; cx.notify(); }
+        if (!was || Math.abs(was.width - next.width) > 0.5 || Math.abs(was.height - next.height) > 0.5) { this.sizes[id] = next; cx.notify(); }
       });
-    const w = this.snap.weeks?.[agent];
-    const size = this.sizes[agent];
+    const w = this.snap.weeks?.[id];
+    const size = this.sizes[id];
     if (!w || w.none || !size) return box;
     const { x0, x1, y0, y1, x, y } = this.scales(w, size);
     const p = this.chartPaths(w, size);
@@ -1117,11 +1123,11 @@ export default class Usage extends View {
     // Now: a hairline, and the dot at the reading, which pulses while a Herdr agent of this
     // chart's kind works (a Codex agent on Codex's chart only). Who works where is Burning now's.
     box.child(div().absolute().left(x(now)).top(y0).w(1).h(y1 - y0).bg(fade(t.foreground, 0.22)));
-    const busy = agents().some((a) => a.status === "working" && (w.agent === "codex") === isCodex(a));
+    const busy = agents().some((a) => a.status === "working" && herdrAgent(a) === w.agent);
     box.child(div().absolute().left(x(now) - 3.5).top(y(usedNow) - 3.5).size(7).rounded(3.5).bg(t.foreground)
       .when(busy, (d) => d.loop("opacity", pulse)));
     // The pointer's hour: a hairline, and the reading at the top of the chart.
-    if (this.hoverAgent === agent && this.hoverAt !== null && this.hoverAt >= w.start && this.hoverAt <= w.end) {
+    if (this.hoverLimit === id && this.hoverAt !== null && this.hoverAt >= w.start && this.hoverAt <= w.end) {
       const r = this.readingAt(w, this.hoverAt);
       const hx = x(this.hoverAt);
       box.child(div().absolute().left(hx).top(y0).w(1).h(y1 - y0).bg(t.muted));
@@ -1139,8 +1145,8 @@ export default class Usage extends View {
       const t1 = w.start + (lx - x0) / (x1 - x0) * (w.end - w.start);
       // Snapped to the hour, so the view is drawn again only when the hour changes.
       const hour = t1 < w.start || t1 > w.end ? null : Math.min(w.end, Math.max(w.start, w.start + Math.round((t1 - w.start) / HOUR_MS) * HOUR_MS));
-      if (hour !== this.hoverAt || this.hoverAgent !== agent) { this.hoverAt = hour; this.hoverAgent = agent; cx.notify(); }
-    }).on_hover((on, cx) => { if (!on && this.hoverAgent === agent && this.hoverAt !== null) { this.hoverAt = null; this.hoverAgent = null; cx.notify(); } });
+      if (hour !== this.hoverAt || this.hoverLimit !== id) { this.hoverAt = hour; this.hoverLimit = id; cx.notify(); }
+    }).on_hover((on, cx) => { if (!on && this.hoverLimit === id && this.hoverAt !== null) { this.hoverAt = null; this.hoverLimit = null; cx.notify(); } });
     return box;
   }
 
@@ -1164,16 +1170,16 @@ export default class Usage extends View {
 
   // ---------------------------------------------------------------- burning now
 
-  // An agent's Burning now, under its chart: the heading, with what 1% of its week costs at the
-  // right, then its projects of the last hour. Every agent's takes the same height.
-  side(t, agent, lines) {
+  // A weekly limit's Burning now, under its chart: the heading, with what 1% of the week costs at
+  // the right, then its agent's projects of the last hour. Every one takes the same height.
+  side(t, id, lines) {
     const el = v_flex().flex_none().h(burnH(lines)).pt(10);
     const head = h_flex().flex_none().h(20).gap(8).items_center()
       .child(div().text_size(BODY).font_semibold().child("Burning now"))
       .child(div().text_size(LABEL).text_color(t.dim).child("last hour"))
       .child(div().flex_1());
     // What one percent of the limit costs at API prices, once there is enough to say.
-    const w = this.snap.weeks?.[agent];
+    const w = this.snap.weeks?.[id];
     if (w && !w.none && w.pct >= 5 && w.cost > 0) {
       head.child(h_flex().gap(5).items_center().text_size(LABEL).text_color(t.muted)
         .child(div().child("1% ≈"))
@@ -1182,28 +1188,30 @@ export default class Usage extends View {
     el.child(head);
     const recent = this.snap.recent;
     if (!recent) return el.child(div().h(ROW_H).text_size(BODY).text_color(t.dim).child("Needs a newer collector."));
-    return el.child(this.burning(t, agent, recent[agent] ?? { rows: [], more: 0, moreTok: 0 }));
+    return el.child(this.burning(t, id, recent[limitOf(id).agent] ?? { rows: [], more: 0, moreTok: 0 }));
   }
 
   // Percent of a limit an hour for what its agent spent in the last hour, by the week's own rate.
-  perHour(agent, x) {
-    const w = this.snap.weeks?.[agent];
+  perHour(id, x) {
+    const w = this.snap.weeks?.[id];
     if (!w || w.none || !(w.pct > 0) || !x) return null;
     // By the week's cost per point; tokens of a model with no price (cost60 0) by its tokens per point.
     if (w.cost > 0 && x.cost60 > 0) return x.cost60 / (w.cost / w.pct);
     return w.tok > 0 && x.tok60 > 0 ? x.tok60 / (w.tok / w.pct) : null;
   }
 
-  // An agent's projects that spent most in the last hour, with its Herdr agents working in them.
-  burning(t, agent, b) {
+  // A limit's agent's projects that spent most in the last hour, with its Herdr agents working in
+  // them.
+  burning(t, id, b) {
+    const agent = limitOf(id).agent;
     const el = v_flex().flex_none();
     if (!b.rows.length) return el.child(div().h(ROW_H).flex().items_center().text_size(BODY).text_color(t.dim).child("Nothing in the last hour."));
     const at = this.working();
     b.rows.forEach((x, i) => {
-      const list = (at.get(x.p) ?? []).filter((a) => isCodex(a) === (agent === "codex"));
+      const list = (at.get(x.p) ?? []).filter((a) => herdrAgent(a) === agent);
       const quiet = Date.now() - x.last > QUIET_MS;
-      const ph = this.perHour(agent, x);
-      const row = h_flex().id(`usage-burn-${agent}-${i}`).flex_none().h(ROW_H).px(6).mx(-6).gap(8).items_center().rounded(4).text_size(BODY)
+      const ph = this.perHour(id, x);
+      const row = h_flex().id(`usage-burn-${id}-${i}`).flex_none().h(ROW_H).px(6).mx(-6).gap(8).items_center().rounded(4).text_size(BODY)
         .text_color(quiet ? t.muted : t.foreground)
         .child(div().size(8).rounded(4).flex_none().bg(this.color(x.p, t)))
         .child(div().min_w(0).truncate().child(this.name(x.p)))
@@ -1411,14 +1419,14 @@ export default class Usage extends View {
         const day = d === today ? "today" : d === yesterday ? "yesterday" : now - s.last < 6 * 86_400_000 ? short(s.last) : date(s.last);
         const bits = [this.name(s.p), day];
         if (s.sub > 0.5) bits.push("mostly subagents");
-        const title = s.title ? (this.hidden() ? alias.title(s.title) : s.title) : s.agent === "codex" ? "Codex session" : "Untitled session";
+        const title = s.title ? (this.hidden() ? alias.title(s.title) : s.title) : agentOf(s.agent).untitled;
         el.child(v_flex().flex_none().h(SESSION_H).when(i > 0, (d) => d.mt(SESSION_GAP))
           .child(h_flex().gap(8).items_center().text_size(BODY).line_height(1.3)
             .child(div().flex_1().min_w(0).truncate().child(title))
             .child(div().flex_none().font_family(MONO).child(tokens(s.tok)))
             .child(div().w(USD_W).flex_none().text_right().font_family(MONO).text_color(t.dim).child(s.cost > 0 ? money(s.cost, s.est) : "")))
           .child(h_flex().gap(5).items_center().text_size(LABEL).line_height(1.3).text_color(t.muted)
-            .child(agentIcon(s.agent ?? "claude", 11))
+            .child(agentIcon(s.agent, 11))
             .child(div().min_w(0).truncate().child(bits.filter(Boolean).join(", ")))));
       });
     }
@@ -1523,10 +1531,11 @@ export default class Usage extends View {
     if (!rv) return el;
     // The models scroll inside what is left (three columns); every share is of all the range's tokens.
     const list = three ? v_flex().id("usage-models").flex_1().min_h(0).overflow_y_scroll().track_scroll(this.modelsScroll).pb(6) : v_flex().flex_none();
-    const top = Math.max(rv.claude[0]?.share ?? 0, rv.codex[0]?.share ?? 0) || 1;
-    const group = (agent, g, ms) => {
-      if (!ms.length) return;
-      list.child(this.groupHead(t, agent, AGENTS[agent], agent, [
+    const top = Math.max(0, ...rv.models.map((g) => g.list[0]?.share ?? 0)) || 1;
+    // An agent's group, folded by its id.
+    const group = (g) => {
+      const { agent, list: ms } = g;
+      list.child(this.groupHead(t, agent, agentOf(agent).name, agent, [
         div().font_family(MONO).whitespace_nowrap().child(tokens(g.T)),
         div().w(USD_W).flex_none().text_right().font_family(MONO).text_color(t.dim).whitespace_nowrap().child(g.cost > 0 ? money(g.cost, g.est) : ""),
       ]));
@@ -1548,9 +1557,10 @@ export default class Usage extends View {
           .child(`${small.length} more, ${sum < 0.01 ? "<1%" : share(sum)}`));
       }
     };
-    group("claude", rv.cgroup, rv.claude);
-    if (rv.claude.length && rv.codex.length) list.child(div().h(4).flex_none());
-    group("codex", rv.xgroup, rv.codex);
+    rv.models.filter((g) => g.list.length).forEach((g, i) => {
+      if (i > 0) list.child(div().h(4).flex_none());
+      group(g);
+    });
     el.child(three ? this.contain("usage-models-wheel", list, this.modelsScroll) : list);
     if (three) el.child(this.machines(t, rv, true));
     return el;
@@ -1650,9 +1660,9 @@ export default class Usage extends View {
     });
   }
 
-  // The weekly limits with earlier weeks: [agent, weeks].
+  // The weekly limits with earlier weeks: [limit id, weeks].
   earlierGroups() {
-    return ["claude", "codex"].map((a) => [a, this.snap?.weeks?.[a]?.earlier ?? []]).filter(([, e]) => e.length);
+    return LIMITS.map((l) => [l.id, this.snap?.weeks?.[l.id]?.earlier ?? []]).filter(([, e]) => e.length);
   }
 
   // The year, across the whole width: the calendar (its cells as big as the width allows, within
@@ -1709,7 +1719,7 @@ export default class Usage extends View {
     if (groups.length) {
       // The hovered week's days and peak, at the title's right end: a line reserved already.
       const hw = this.hoverWeek;
-      const said = hw ? `${groups.length > 1 ? `${AGENTS[hw.agent]}, ` : ""}${weekSpan(hw.resets)}: ${hw.peak >= 100 ? "ran dry" : `${Math.round(hw.peak)}%`}` : null;
+      const said = hw ? `${groups.length > 1 ? `${limitOf(hw.limit).name}, ` : ""}${weekSpan(hw.resets)}: ${hw.peak >= 100 ? "ran dry" : `${Math.round(hw.peak)}%`}` : null;
       ew = v_flex().flex_1().min_w(0).child(this.title("Earlier weeks", said, t));
       const h = groups.length === 1 ? 2 * EARLIER_H + 8 : EARLIER_H;
       // One pitch for both rows, from the room between the label and the percentage and the
@@ -1717,7 +1727,7 @@ export default class Usage extends View {
       const areaW = Math.max(EARLIER_PITCH_MIN, lay.earlierW - EARLIER_LABEL - 8 - 6 - EARLIER_PCT);
       const most = Math.min(Math.max(...groups.map(([, e]) => e.length)), Math.floor(areaW / EARLIER_PITCH_MIN));
       const pitch = Math.min(areaW / most, EARLIER_BAR_MAX / 0.7);
-      groups.forEach(([agent, earlier], i) => ew.child(this.earlierWeeks(t, agent, earlier.slice(-most), h, pitch).when(i > 0, (d) => d.mt(8))));
+      groups.forEach(([id, earlier], i) => ew.child(this.earlierWeeks(t, id, earlier.slice(-most), h, pitch).when(i > 0, (d) => d.mt(8))));
     }
     if (lay.yearOne) {
       const row = h_flex().items_start().gap(YEAR_GAP).child(cal).child(recs);
@@ -1729,21 +1739,22 @@ export default class Usage extends View {
     return el.child(cal).child(under);
   }
 
-  // An agent's weeks before this one, oldest left, on one scale to 100%, colored by where they
+  // A weekly limit's weeks before this one, oldest left, on one scale to 100%, colored by where they
   // ended, `h` px tall, `pitch` apart, the newest against the percentage. A week that ran dry
   // has a cap in the foreground color on its bar, so it doesn't differ from a tight one by color
   // alone. The pointer on a week names it in the title (hoverWeek).
-  earlierWeeks(t, agent, shown, h, pitch) {
+  earlierWeeks(t, id, shown, h, pitch) {
+    const l = limitOf(id);
     const bw = Math.max(4, Math.min(EARLIER_BAR_MAX, Math.round(pitch * 0.7)));
     // Each week a bar on a track of the full height, so a low week reads as low.
     const area = div().relative().h(h).w(Math.ceil(shown.length * pitch)).flex_none();
     shown.forEach((wk, i) => {
       const v = Math.max(2, Math.min(100, wk.peak) / 100 * h);
-      const on = this.hoverWeek?.agent === agent && this.hoverWeek?.resets === wk.resets;
-      const bar = div().id(`usage-ew-${agent}-${i}`).absolute().left(Math.round(i * pitch + (pitch - bw))).top(0).w(bw).h(h)
+      const on = this.hoverWeek?.limit === id && this.hoverWeek?.resets === wk.resets;
+      const bar = div().id(`usage-ew-${id}-${i}`).absolute().left(Math.round(i * pitch + (pitch - bw))).top(0).w(bw).h(h)
         .on_hover((hov, cx) => {
-          if (hov) { if (!on) { this.hoverWeek = { agent, resets: wk.resets, peak: wk.peak }; cx.notify(); } }
-          else if (this.hoverWeek?.agent === agent && this.hoverWeek?.resets === wk.resets) { this.hoverWeek = null; cx.notify(); }
+          if (hov) { if (!on) { this.hoverWeek = { limit: id, resets: wk.resets, peak: wk.peak }; cx.notify(); } }
+          else if (this.hoverWeek?.limit === id && this.hoverWeek?.resets === wk.resets) { this.hoverWeek = null; cx.notify(); }
         })
         .child(div().absolute().left(0).top(0).w(bw).h(h).rounded(1.5).bg(on ? t.selected : t.hover))
         .child(div().absolute().left(0).top(h - v).w(bw).h(v).rounded(1.5).bg(levelColor(endLevel(wk.peak), t)));
@@ -1752,7 +1763,7 @@ export default class Usage extends View {
     });
     const last = shown[shown.length - 1];
     return h_flex().h(h).items_end().text_size(LABEL)
-      .child(h_flex().w(EARLIER_LABEL).flex_none().gap(6).items_center().text_color(t.muted).child(agentIcon(agent, 12)).child(div().child(AGENTS[agent])))
+      .child(h_flex().w(EARLIER_LABEL).flex_none().gap(6).items_center().text_color(t.muted).child(agentIcon(l.agent, 12)).child(div().child(l.name)))
       .child(div().flex_1().min_w(8))
       .child(area)
       .child(div().w(EARLIER_PCT).ml(6).flex_none().text_right().text_color(t.dim).font_family(MONO).child(`${Math.round(last.peak)}%`));

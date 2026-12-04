@@ -7,18 +7,24 @@
 // price table) and how much of them is an estimate (`est`, in dollars).
 //
 //   prepare()    the documents of every machine as one set of rows, each tagged with its
-//                machine, project keys and names, the freshest limit readings, the biggest
-//                sessions and what each project spent in the last hour ("Burning now")
-//   weekView()   one agent's weekly limit: bands, even pace, projection, what each project ate,
-//                the earlier weeks
+//                machine, project keys and names, each agent's freshest limit readings
+//                (`limits`, by agent), the biggest sessions and what each project spent in the
+//                last hour ("Burning now")
+//   weekView()   one weekly limit (agents.js LIMITS): bands, even pace, projection, what each
+//                project ate, the earlier weeks
+//   shortWindows() the limits shorter than a week, in the agents' order
 //   rangeView()  the range's figures, its bars and the three columns, for one range and filter
 //   yearView()   the calendar of the last 53 weeks and its records
+//
+// The agents are agents.js's tables, in their order: nothing here names one, but where Claude's
+// own records stand apart (its message counts before the first transcript, `firstClaude`).
 //
 // Every part of a v2 or v3 document (top, recent, limits.*.weeks, took.docker) is optional: an
 // older document leaves that part out. The results are plain data, small enough to keep as the
 // snapshot shown at the next open.
 
 import { pace, verdict, burn, evenAt, bends, usableMsBetween, WEEK_MS, HOUR_MS } from "./pace.js";
+import { AGENTS, LIMITS, agentOf, agentId, limitOf } from "./agents.js";
 
 export const DAY_MS = 86_400_000;
 // Colored projects of a weekly limit: the rest are one band.
@@ -119,15 +125,18 @@ export function prepare(docs, now) {
   const top = [];
   const recent = new Map();
   const docker = {};
-  let claude = null, codex = null, older = null, firstClaude = null, firstDay = null, tz = null, blocked = false;
+  // Each agent's limits: the freshest reading of any machine (the limits are the account's).
+  const limits = Object.fromEntries(AGENTS.map((a) => [a.id, null]));
+  let older = null, firstClaude = null, firstDay = null, tz = null, blocked = false;
   for (const { machine, doc } of docs) {
     if (!doc || !Array.isArray(doc.rows)) continue;
     if (machine === null) { older = doc.older ?? null; tz = doc.tz ?? null; }
     if (doc.took?.volumesBlocked) blocked = true;
     if (typeof doc.took?.docker === "string") docker[machine ?? ""] = doc.took.docker;
-    const lc = doc.limits?.claude, lx = doc.limits?.codex;
-    if (lc && (!claude || lc.at > claude.at)) claude = lc;
-    if (lx && (!codex || lx.at > codex.at)) codex = lx;
+    for (const a of AGENTS) {
+      const l = doc.limits?.[a.id];
+      if (l && (!limits[a.id] || l.at > limits[a.id].at)) limits[a.id] = l;
+    }
     for (const r of doc.rows) {
       const p = project(machine, r.project ?? "");
       const dm = day(r.d);
@@ -151,7 +160,7 @@ export function prepare(docs, now) {
       if (!s || !Number.isFinite(s.last)) continue;
       const cost = typeof s.cost === "number" ? s.cost : null;
       top.push({
-        p: project(machine, s.project ?? ""), agent: s.agent === "codex" ? "codex" : "claude",
+        p: project(machine, s.project ?? ""), agent: agentId(s.agent),
         title: typeof s.title === "string" && s.title.trim() ? s.title.trim() : null, last: s.last,
         tok: typeof s.tok === "number" ? s.tok : 0, cost, est: s.est === true && cost !== null ? cost : 0, sub: typeof s.sub === "number" ? s.sub : 0,
       });
@@ -197,7 +206,7 @@ export function prepare(docs, now) {
   top.sort((a, b) => b.tok - a.tok);
   // blocked: OrbStack's volumes did not answer on some machine (collector v1).
   return {
-    now, rows, sessions, projects: Object.fromEntries(projects), claude, codex, older, firstClaude, firstDay, tz, blocked,
+    now, rows, sessions, projects: Object.fromEntries(projects), limits, older, firstClaude, firstDay, tz, blocked,
     top, docker, hasRecent: docs.some(({ doc }) => Array.isArray(doc?.recent)),
     recent: [...recent.values()].sort((a, b) => b.tok60 - a.tok60 || b.n60 - a.n60 || (a.p < b.p ? -1 : a.p > b.p ? 1 : 0))
       .map((x) => ({ ...x, cost60: round2(x.cost60) })),
@@ -206,21 +215,21 @@ export function prepare(docs, now) {
 
 // One entry a project and agent: { p, agent, tok60, cost60, est, n15, n60, last }.
 function addRecent(map, p, x) {
-  const agent = x.agent === "codex" ? "codex" : "claude";
+  const a = agentOf(x.agent), agent = a.id;
   const k = `${agent}\n${p}`;
   const o = map.get(k) ?? { p, agent, tok60: 0, cost60: 0, est: false, n15: 0, n60: 0, last: 0 };
   const cost = x.cost60 ?? 0;
   o.tok60 += x.tok60 ?? 0; o.cost60 += cost; o.n15 += x.n15 ?? 0; o.n60 += x.n60 ?? 0;
-  if (cost > 0 && (x.est || agent === "codex")) o.est = true;
+  if (cost > 0 && (x.est || a.estimate)) o.est = true;
   o.last = Math.max(o.last, x.last ?? 0);
   map.set(k, o);
 }
 
 // Each agent's Burning now: its first `most` projects of the last hour (by tokens), and what is
-// left as a count and tokens. → { claude: { rows, more, moreTok }, codex: { ... } }
+// left as a count and tokens. → { <agent>: { rows, more, moreTok } }, every agent.
 export function burning(recent, most) {
   const out = {};
-  for (const agent of ["claude", "codex"]) {
+  for (const { id: agent } of AGENTS) {
     const mine = recent.filter((x) => x.agent === agent);
     const rest = mine.slice(most);
     out[agent] = { rows: mine.slice(0, most), more: rest.length, moreTok: rest.reduce((a, x) => a + x.tok60, 0) };
@@ -249,9 +258,10 @@ function rank(rows, w) {
   return [...m].sort((a, b) => b[1] - a[1]);
 }
 
-// One agent's weekly limit (`agent`: "claude" or "codex"), at `now`.
-export function weekView(data, now, agent = "claude") {
-  const lim = agent === "codex" ? data.codex : data.claude;
+// One weekly limit (`id`: an agents.js LIMITS id), at `now`. `agent` is whose rows weigh on it.
+export function weekView(data, now, id) {
+  const { id: limit, agent } = limitOf(id);
+  const lim = data.limits?.[agent] ?? null;
   const week = lim?.week;
   const earlier = (Array.isArray(lim?.weeks) ? lim.weeks : [])
     .filter((w) => w && typeof w.peak === "number" && (!week?.resets || w.resets < week.resets - 3 * HOUR_MS))
@@ -259,7 +269,7 @@ export function weekView(data, now, agent = "claude") {
   // Without a reading the projects of the last seven days still get their colors.
   if (!week || week.pct == null || !week.resets || week.resets <= now) {
     const rows = windowRows(data, agent, now - WEEK_MS, now);
-    return { agent, none: true, stale: week?.resets && week.resets <= now ? week.resets : null, top: rank(rows, weigher(rows)).slice(0, TOP).map(([k]) => k), fiveHour: lim?.fiveHour ?? null, at: lim?.at ?? null, earlier };
+    return { limit, agent, none: true, stale: week?.resets && week.resets <= now ? week.resets : null, top: rank(rows, weigher(rows)).slice(0, TOP).map(([k]) => k), fiveHour: lim?.fiveHour ?? null, at: lim?.at ?? null, earlier };
   }
   const end = week.resets, start = end - WEEK_MS, upto = Math.min(now, end);
   const rows = windowRows(data, agent, start, upto);
@@ -357,11 +367,30 @@ export function weekView(data, now, agent = "claude") {
     projection = bends(now, to).map((t) => [t, Math.min(100, week.pct + rate * usableMsBetween(now, t))]);
   }
   return {
-    agent, none: false, start, end, now: upto, pct: week.pct, at: lim.at, fiveHour: lim.fiveHour ?? null,
+    limit, agent, none: false, start, end, now: upto, pct: week.pct, at: lim.at, fiveHour: lim.fiveHour ?? null,
     samples, pace: p, verdict: v, burst: burn(week, lim.at, now), top, times, tops, even, projection,
     cost: round2(cost), tok, est: round2(est), earlier, points, pts: share.slice(0, POINTS_MOST), ptsRest,
     readings: pts.slice(1).map(([t, v]) => [t, v]),
   };
+}
+
+// The limits shorter than a week, in the agents' order: the statusline's five hours (`fiveHour`)
+// and the windows of rate_limits under a week (`primary`, `secondary`). `limit` is the weekly
+// limit of the same agent, the one a click on its ruler shows.
+// → [{ id, agent, limit, pct, resets, windowMs }]
+export function shortWindows(data) {
+  const out = [];
+  for (const a of AGENTS) {
+    const l = data.limits?.[a.id];
+    if (!l) continue;
+    const limit = LIMITS.find((x) => x.agent === a.id)?.id ?? null;
+    const add = (pct, resets, windowMs) => {
+      if (pct != null && resets && windowMs) out.push({ id: `${a.id}-${Math.round(windowMs / 60_000)}`, agent: a.id, limit, pct, resets, windowMs });
+    };
+    if (l.fiveHour) add(l.fiveHour.pct, l.fiveHour.resets, 5 * HOUR_MS);
+    for (const x of [l.primary, l.secondary]) if (x && x.windowMinutes && x.windowMinutes < 10080) add(x.pct, x.resets, x.windowMinutes * 60_000);
+  }
+  return out;
 }
 
 // The [from, to) of a range, and of the one before it.
@@ -522,12 +551,12 @@ export function rangeView(data, id, filter, now, claims) {
     for (const b of boxes) machines.push(mrow(b));
   }
 
-  // Models, one unit: each model's share is of every token of the range, both agents; each
+  // Models, one unit: each model's share is of every token of the range, every agent's; each
   // agent's group keeps its own totals. A model with no price says so (`priced`).
-  const groups = { claude: { T: 0, cost: 0, est: 0, models: new Map() }, codex: { T: 0, cost: 0, est: 0, models: new Map() } };
+  const groups = Object.fromEntries(AGENTS.map((a) => [a.id, { T: 0, cost: 0, est: 0, models: new Map() }]));
   let subT = 0;
   for (const r of mine) {
-    const g = groups[r.a === "codex" ? "codex" : "claude"];
+    const g = groups[agentId(r.a)];
     g.T += r.T; g.cost += r.cost; g.est += r.est;
     if (r.sub) subT += r.T;
     const m = g.models.get(r.model) ?? { T: 0, cost: 0, est: 0, priced: false };
@@ -551,7 +580,8 @@ export function rangeView(data, id, filter, now, claims) {
 
   return {
     id, filter, segKeys, T, cost: round2(cost), est: round2(est), n, tokens, sessions: sess, unit, bars, most, prev, projects, sparks, biggest,
-    machines, claude: list(groups.claude), codex: list(groups.codex), cgroup: total(groups.claude), xgroup: total(groups.codex),
+    // Every agent's group, in the agents' order: { agent, T, cost, est, list }.
+    machines, models: AGENTS.map((a) => ({ agent: a.id, ...total(groups[a.id]), list: list(groups[a.id]) })),
     sub: T > 0 ? subT / T : null, older, empty: mine.length === 0,
   };
 }
