@@ -4,8 +4,11 @@
 //   node gen-usage.mjs <sandbox home>        (the home must have "herdr-app-demo" in its path)
 //
 // Writes, after deleting them: <home>/.claude/projects, <home>/.claude/statusline/.usage-cache.json,
-// <home>/.claude/stats-cache.json, <home>/.codex/sessions, <home>/.local/state/herdr-usage/.
-// Nothing else. Everything is relative to Date.now(); the rest comes from seeded random numbers
+// <home>/.claude/stats-cache.json, <home>/.codex/sessions, <home>/.local/state/herdr-usage/, and
+// in <home>/.gemini/antigravity-cli: conversations, conversation_summaries.db and
+// statusline/.usage-cache.json. Nothing else. Antigravity's conversations are SQLite files: without
+// node:sqlite (Node 22.13 or later) they are left out, with a warning, and its limits are not.
+// Everything is relative to Date.now(); the rest comes from seeded random numbers
 // keyed by the local date, so two runs on the same day give the same picture.
 //
 // Run it in the time zone the app runs in: days and hours are local ones.
@@ -130,6 +133,7 @@ const codexCost = (m, e) => { const p = CODEX_PRICE[m]; return ((e.input - e.cac
 function intensity(dm, kind) {
   const a = ago(dm);
   if (kind === 'codex' && a > 185) return 0;
+  if (kind === 'agy' && a > 40) return 0;
   const t = new Date(dm);
   const mo = t.getMonth(), d = t.getDate(), dow = t.getDay();
   if (mo === 7 && d >= 8 && d <= 23) return 0;
@@ -227,6 +231,43 @@ function codexSession(seed, o) {
   return { id, project: o.project, start: o.start, events, forks, all: [...events, ...forks.flatMap((f) => f.events)] };
 }
 
+// ------------------------------------------------------------ Antigravity conversations
+
+// One agy conversation: its model calls, each reading the context back from the cache, and a
+// compaction (a call of its own) when the context passes 400K. Gemini only: the Claude/GPT group's
+// window has not started. 1532 is agy's number for the model.
+const AGY_MODEL = [1532, 'gemini-4-neon'];
+function agySession(seed, o) {
+  const r = rng(seed);
+  const upto = Math.min(o.upto ?? Infinity, NOW - 75_000);
+  const run = (key, n, t0, ctx0, sub) => {
+    const calls = [];
+    let ctx = ctx0, t = t0;
+    for (let i = 0; i < n && t <= upto; i++) {
+      const fresh = Math.round(600 + logn(r, sub ? 1400 : 2600, 0.8));
+      const out = Math.round(clamp(logn(r, sub ? 380 : 720, 0.9), 20, 12000));
+      calls.push({ ts: Math.round(t), in: fresh, out, cr: ctx, cw: 0, rid: hex(`${key}:${i}`, 24) });
+      ctx += fresh + out;
+      t += (25 + r() * 70) * 1000 + (r() < (o.steady ? 0 : 0.03) ? (3 + r() * 12) * MIN : 0);
+      if (ctx > 400_000 && t <= upto) {
+        calls.push({ ts: Math.round(t), compaction: true, in: 1200, out: Math.round(2500 + r() * 2000), cr: ctx, cw: 0, rid: hex(`${key}:c${i}`, 24) });
+        ctx = 24_000 + Math.floor(r() * 8000);
+        t += 20_000;
+      }
+    }
+    return calls;
+  };
+  const id = uuid(seed);
+  const calls = run(id, o.calls, o.start, 11_000 + Math.floor(r() * 4000), false);
+  const subs = [];
+  if (calls.length > 12 && r() < (o.subs ?? 0.15)) {
+    const sid = uuid(`${seed}:sub`);
+    const sub = run(sid, 6 + Math.floor(r() * 20), calls[Math.floor(r() * (calls.length - 6))].ts + 2000, 9000, true);
+    if (sub.length) subs.push({ id: sid, calls: sub });
+  }
+  return { id, project: o.project, title: o.title, start: o.start, calls, subs, all: [...calls, ...subs.flatMap((s) => s.calls)] };
+}
+
 // ------------------------------------------------------------ the last 30 days
 
 const claude = [];
@@ -283,6 +324,33 @@ claude.push(claudeSession('live:atlas', { project: P('atlas-api'), start: NOW - 
 claude.push(claudeSession('live:nimbus', { project: P('nimbus-web'), start: NOW - 38 * MIN, upto: NOW - 4 * MIN, replies: 9999, rate: 1.5, model: 'claude-sonnet-5-5', subs: 1, title: 'Replace the date picker' }));
 codex.push(codexSession('live:ledger', { project: P('ledger-cli'), start: NOW - 70 * MIN, replies: 0, events: 9999, model: 'gpt-6.2-sol', forks: 1 }));
 codex.push(codexSession('live:quarry', { project: P('quarry'), start: NOW - 52 * MIN, upto: NOW - 26 * MIN, events: 9999, model: 'gpt-6.2-astra', forks: 0, slow: 1.3 }));
+
+// Antigravity, for six weeks: agy deletes no conversation, so every one of them counts. Its
+// streams of random numbers are its own, so Claude's and Codex's figures stay what they were.
+const agy = [];
+for (let dm = shift(TODAY, -40); dm <= TODAY; dm = shift(dm, 1)) {
+  const ds = dayStr(dm), ia = intensity(dm, 'agy');
+  const ra = rng(`aday:${ds}`);
+  for (let total = dm === TODAY ? 40 : 0, n = 0, target = Math.round(ia * 130); total < target; n++) {
+    const size = Math.round(clamp(logn(ra, 32, 0.7), 5, 150));
+    total += size;
+    const start = at(dm, pick(ra, HOURS), Math.floor(ra() * 60));
+    if (start > NOW) continue;
+    const project = pick(ra, [[P('fieldnotes'), 0.4], [P('nimbus-web'), 0.35], [P('quarry'), 0.25]]);
+    const s = agySession(`a:${ds}:${n}`, { project, start, calls: size, title: titleFor(project, ra) });
+    if (s.calls.length) agy.push(s);
+  }
+}
+agy.push(agySession('live:fieldnotes', { project: P('fieldnotes'), start: NOW - 48 * MIN, calls: 9999, subs: 1, steady: true, title: 'Sync attachments in the background' }));
+// Biggest sessions lists the biggest together: none of them with a title another has there.
+{
+  const tok = (s) => s.all.reduce((a, c) => a + c.in + c.out + c.cr + c.cw, 0);
+  const used = new Set(HEROES.map((h) => h[4]));
+  for (const s of agy.slice().sort((a, b) => tok(b) - tok(a)).slice(0, 8)) {
+    if (s.title && used.has(s.title)) s.title = (TITLES[path.basename(s.project)] || []).find((t) => !used.has(t)) ?? null;
+    if (s.title) used.add(s.title);
+  }
+}
 
 // ------------------------------------------------------------ the limits
 
@@ -383,6 +451,27 @@ function codexLimits(e) {
 const codexWeeks = {};
 X_PEAKS.forEach((peak, i) => { const r = X_RESETS - (i + 1) * WEEK; if (r <= T_FROM) codexWeeks[String(r)] = syntheticTrail(r, peak, 'codex'); });
 
+// Antigravity: Gemini's week began 2.6 days ago and is heading for about 70%, weighed by tokens
+// (no dollars), with decimals as agy gives them. Claude/GPT's has not started. Only the weekly
+// windows: the pictures show no five-hour limits.
+const agyCalls = agy.flatMap((s) => s.all);
+const G_START = Math.round((NOW - 2.6 * DAY) / MIN) * MIN;
+const G_RESETS = G_START + WEEK;
+const G_PCT = Math.round(clamp(70 * paceFraction(G_START, G_RESETS), 15, 45) * 100) / 100;
+const Wg = cumulative(agyCalls.map((c) => [c.ts, c.in + c.out + c.cr + c.cw]));
+const gNow = Wg(G_START, AT) || 1;
+const gTrail = [];
+for (let t = G_START + HOUR; t < AT - 25 * MIN; t += HOUR) {
+  const v = Math.floor(G_PCT * Wg(G_START, t) / gNow + 1e-9);
+  if (v > (gTrail.length ? gTrail[gTrail.length - 1][1] : 0)) gTrail.push([t - Math.floor(rng(`gt:${t}`)() * 40) * MIN, v]);
+}
+const gSamples = []; // under 20 minutes of them, as Claude's
+for (let t = AT - 15 * MIN; t < AT; t += 5 * MIN) gSamples.push([t, Math.round(G_PCT * Wg(G_START, t) / gNow * 100) / 100]);
+gSamples.push([AT, G_PCT]);
+const G_PEAKS = [64, 48, 81, 37, 22];
+const agyWeeks = { gemini: { [String(G_RESETS)]: gTrail } };
+G_PEAKS.forEach((peak, i) => { const r = G_RESETS - (i + 1) * WEEK; agyWeeks.gemini[String(r)] = syntheticTrail(r, peak, 'agy'); });
+
 // ------------------------------------------------------------ history before the transcripts
 
 const rows = [], sessRows = [];
@@ -438,7 +527,8 @@ for (let dm = S_FROM; dm < H_FROM; dm = shift(dm, 1)) {
 // ------------------------------------------------------------ writing
 
 const rm = (p) => fs.rmSync(p, { recursive: true, force: true });
-for (const p of ['.claude/projects', '.claude/statusline/.usage-cache.json', '.claude/stats-cache.json', '.codex/sessions', '.local/state/herdr-usage']) rm(path.join(HOME, p));
+for (const p of ['.claude/projects', '.claude/statusline/.usage-cache.json', '.claude/stats-cache.json', '.codex/sessions', '.local/state/herdr-usage',
+  '.gemini/antigravity-cli/conversations', '.gemini/antigravity-cli/conversation_summaries.db', '.gemini/antigravity-cli/statusline/.usage-cache.json']) rm(path.join(HOME, p));
 const files = [];
 function put(file, lines, mtime) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -512,6 +602,65 @@ fs.writeFileSync(statusline, JSON.stringify({
 }));
 fs.utimesSync(statusline, new Date(AT), new Date(AT));
 
+// Antigravity's statusline's file (statusline/agy.mjs), and its conversations as agy keeps them: a
+// SQLite file each, with protobuf fields (only what collect.mjs reads of them).
+const AGY = path.join(HOME, '.gemini', 'antigravity-cli');
+const agyLine = path.join(AGY, 'statusline', '.usage-cache.json');
+fs.mkdirSync(path.dirname(agyLine), { recursive: true });
+fs.writeFileSync(agyLine, JSON.stringify({ v: 1, at: AT, buckets: {
+  'gemini-weekly': { window: 'weekly', pct: G_PCT, resets: G_RESETS, samples: gSamples, seen: { 4242: [G_PCT, AT] } },
+  '3p-weekly': { window: 'weekly', pct: 0, resets: null, samples: [[AT, 0]], seen: { 4242: [0, AT] } },
+} }));
+fs.utimesSync(agyLine, new Date(AT), new Date(AT));
+
+const SQLITE = await import('node:sqlite').then((m) => m.DatabaseSync).catch(() => null);
+const pbVarint = (n) => { const out = []; do { let b = n % 128; n = Math.floor(n / 128); if (n > 0) b |= 0x80; out.push(b); } while (n > 0); return Buffer.from(out); };
+const pb = (fields) => Buffer.concat(fields.map(([f, v]) => {
+  if (typeof v === 'number') return Buffer.concat([pbVarint(f * 8), pbVarint(v)]);
+  const b = Buffer.from(v);
+  return Buffer.concat([pbVarint(f * 8 + 2), pbVarint(b.length), b]);
+}));
+const pbTs = (ms) => pb([[1, Math.floor(ms / 1000)], [2, (ms % 1000) * 1e6]]);
+function agyConv(dir, id, cwd, calls) {
+  const file = path.join(dir, `${id}.db`);
+  const db = new SQLITE(file);
+  db.exec('pragma journal_mode = wal');
+  db.exec('create table steps (idx integer primary key, step_type integer, metadata blob, step_payload blob)');
+  db.exec('create table gen_metadata (idx integer primary key, data blob)');
+  db.exec('create table trajectory_metadata_blob (id text primary key, data blob)');
+  db.exec('begin');
+  db.prepare('insert into trajectory_metadata_blob values (?, ?)').run('main', pb([[1, pb([[1, `file://${cwd}`]])]]));
+  db.prepare('insert into gen_metadata values (?, ?)').run(0, pb([[1, pb([[3, AGY_MODEL[0]], [19, AGY_MODEL[1]]])]]));
+  const step = db.prepare('insert into steps values (?, ?, ?, ?)');
+  step.run(0, 14, pb([[1, pbTs(calls[0].ts - 6000)], [7, pbTs(calls[0].ts - 5000)]]), Buffer.from('-')); // the prompt
+  calls.forEach((c, i) => step.run(i + 1, c.compaction ? 23 : 15, pb([
+    ...(c.compaction ? [] : [[1, pbTs(c.ts - 4000)]]), [7, pbTs(c.ts)],
+    [9, pb([[1, AGY_MODEL[0]], [2, c.in], [3, c.out], [5, c.cr], [6, 24], [7, c.rid]])],
+  ]), Buffer.from('-')));
+  db.exec('commit');
+  db.close();
+  const last = new Date(calls[calls.length - 1].ts);
+  fs.utimesSync(file, last, last);
+}
+if (SQLITE) {
+  const dir = path.join(AGY, 'conversations');
+  fs.mkdirSync(dir, { recursive: true });
+  const sums = new SQLITE(path.join(AGY, 'conversation_summaries.db'));
+  sums.exec('create table conversation_summaries (conversation_id text primary key, title text, parent_conversation_id text, workspace_uris text)');
+  const sum = sums.prepare('insert into conversation_summaries values (?, ?, ?, ?)');
+  for (const s of agy) {
+    agyConv(dir, s.id, s.project, s.calls);
+    sum.run(s.id, s.title ?? '', '', JSON.stringify([`file://${s.project}`]));
+    for (const sub of s.subs) {
+      agyConv(dir, sub.id, s.project, sub.calls);
+      sum.run(sub.id, '', s.id, JSON.stringify([`file://${s.project}`]));
+    }
+  }
+  sums.close();
+} else {
+  console.error(`gen-usage: no node:sqlite in node ${process.version} (Node 22.13 or later has it): Antigravity's conversations are left out, its limits are not.`);
+}
+
 fs.writeFileSync(path.join(HOME, '.claude', 'stats-cache.json'), JSON.stringify({
   version: 2, lastComputedDate: dayStr(shift(TODAY, -1)), dailyActivity: activity, dailyModelTokens: modelTokens,
 }));
@@ -519,8 +668,9 @@ fs.writeFileSync(path.join(HOME, '.claude', 'stats-cache.json'), JSON.stringify(
 const state = path.join(HOME, '.local', 'state', 'herdr-usage');
 fs.mkdirSync(state, { recursive: true });
 fs.writeFileSync(path.join(state, 'history.json'), JSON.stringify({ v: 1, rows, sessions: sessRows }));
-fs.writeFileSync(path.join(state, 'limits.json'), JSON.stringify({ v: 1, claudeWeeks, codexWeeks }));
+fs.writeFileSync(path.join(state, 'limits.json'), JSON.stringify({ v: 1, claudeWeeks, codexWeeks, agyWeeks }));
 
 const replies = claude.reduce((a, s) => a + s.all.length, 0), events = codex.reduce((a, s) => a + s.all.length, 0);
 console.log(`gen-usage: ${HOME}: ${claude.length} Claude sessions (${replies} replies), ${codex.length} Codex sessions (${events} events), ` +
-  `${rows.length} history rows, ${activity.length} stats days; Claude week ${C_PCT}%, Codex week ${X_PCT}%`);
+  `${agy.length} Antigravity conversations (${agyCalls.length} calls), ` +
+  `${rows.length} history rows, ${activity.length} stats days; Claude week ${C_PCT}%, Codex week ${X_PCT}%, Gemini week ${G_PCT}%`);

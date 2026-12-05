@@ -20,7 +20,7 @@ Install `mods/agent-usage/` and merge the package keys. Put `{"mod":"agent-usage
 
 ## Watch out
 
-The small widget reads limit figures directly. Keep the full collector out of its refresh loop. Keep readings monotonic within one reset window. Claude's and Antigravity's limits need a compatible statusline cache. Their token history works independently. Antigravity's usage has no dollars: weigh its limits by tokens, each group of models on its own limit. Mark estimated Codex costs with ≈ and leave unknown prices unpriced. Keep the word "pace" for the even line and say the projection as "heading for N%": the projection counts at least one usable day as elapsed, so on a week's first day it can sit far under 100% while usage is past the even line, and the forecast's second line says so.
+The small widget reads limit figures directly. Keep the full collector out of its refresh loop. Keep readings monotonic within one reset window. Claude's and Antigravity's limits need their statusline caches: `mods/agent-usage/statusline/claude.mjs` and `agy.mjs` are the agents' status line commands that keep them, run by each agent, never by Herdr. Their token history works independently. Antigravity's usage has no dollars: weigh its limits by tokens, each group of models on its own limit. Mark estimated Codex costs with ≈ and leave unknown prices unpriced. Keep the word "pace" for the even line and say the projection as "heading for N%": the projection counts at least one usable day as elapsed, so on a week's first day it can sit far under 100% while usage is past the even line, and the forecast's second line says so.
 
 ## Done when
 

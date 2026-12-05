@@ -34,12 +34,33 @@ Above Spaces, each agent gets a row for its most urgent limit (Antigravity's is 
 
 `1` to `4` choose the range, `r` reads again, `h` [hides names](hide-names.md), and Escape clears the project filter, then closes. `cmd-shift-u` is in `keys.json` under `global` (`mod.open:agent-usage`). More commands can be bound: `agent-usage.refresh`, `agent-usage.day`, `agent-usage.week`, `agent-usage.month`, `agent-usage.all`, `agent-usage.names`, and `agent-usage.claude`, `agent-usage.codex`, `agent-usage.agy-gemini` and `agent-usage.agy-3p` to show that weekly limit when the charts take turns.
 
+## Claude's and Antigravity's limits
+
+Claude Code and `agy` hand their limits only to a status line command, so Agent Usage brings one for each, in its own folder: once it is installed, `~/.config/herdr-app/mods/agent-usage/statusline/` (in the Herdr home). Each keeps the file Agent Usage reads, and shows the limits under the agent's prompt. Codex needs none: its limits are in its own session files.
+
+- **Claude Code**, in `~/.claude/settings.json`:
+
+  ```json
+  "statusLine": { "type": "command", "command": "node ~/.config/herdr-app/mods/agent-usage/statusline/claude.mjs" }
+  ```
+
+  It shows the model, the folder, and the five-hour and weekly limits with when they reset, and replaces a status line you already have. Claude Code gives the limits only to claude.ai subscribers, after a session's first reply.
+- **Antigravity**, in `~/.gemini/antigravity-cli/settings.json`:
+
+  ```json
+  "statusLine": { "command": "node ~/.config/herdr-app/mods/agent-usage/statusline/agy.mjs", "stack_with_default": true }
+  ```
+
+  It adds one line under `agy`'s own: each group of models (Gemini, and Claude/GPT) with its five-hour and weekly quota. A window that hasn't started shows 0% with no reset.
+
+On a connected machine, copy the script there and point that machine's agent at it: Herdr runs the collector there, but the agent runs its own status line. Both ask the network nothing, write only their file, and never exit with an error (`agy` turns off a status line that fails a few times): without a reading, they show what the file last said.
+
 ## Where the figures come from
 
 It only reads, and it asks the network nothing.
 
 - **Usage:** Claude Code's transcripts and cost records (`~/.claude/projects`), Codex's sessions (`~/.codex/sessions`) and Antigravity's conversations (`~/.gemini/antigravity-cli/conversations`), read by one Node script, `packages/agent-usage/mods/agent-usage/collect.mjs`. It needs `node` 18 or later, and uses ripgrep when there is one. Antigravity keeps each conversation in a SQLite file: reading it needs `node` 22.13 or later, and only its token counts, models, folder and title are taken from it.
-- **Limits:** Codex's come from its own session files, leaving out a sub-agent's copy of its parent's history (old readings, stamped anew) and a model's own limit such as Spark's; a reading 3 points or more lower is believed, as a reset, once another 10 minutes later is as low. Claude's come from the file my statusline writes, `~/.claude/statusline/.usage-cache.json`: without one there is no Claude limit, and the usage still shows. Every Claude Code session writes that file with the reading of its own last reply, so a session left idle puts an older, lower one back. A reset of the limit inside the week shows as soon as the statusline sees it, when the file keeps each session's last reading (`week.seen`); without that, a lower reading is believed once the file has said it twice, at least ten minutes apart, with nothing higher in between. Antigravity's come from `~/.gemini/antigravity-cli/statusline/.usage-cache.json`, which a status line command for `agy` writes from the quota `agy` hands it: without that file there is no Antigravity limit. That statusline keeps each `agy` session's last reading and believes only one that moved, so a reset of the limit shows at once. No dollars are shown for Antigravity.
+- **Limits:** Codex's come from its own session files, leaving out a sub-agent's copy of its parent's history (old readings, stamped anew) and a model's own limit such as Spark's; a reading 3 points or more lower is believed, as a reset, once another 10 minutes later is as low. Claude's come from the file its status line writes (above), `~/.claude/statusline/.usage-cache.json`: without one there is no Claude limit, and the usage still shows. Every Claude Code session writes that file with the reading of its own last reply, so a session left idle puts an older, lower one back. A reset of the limit inside the week shows as soon as the statusline sees it, when the file keeps each session's last reading (`week.seen`); without that, a lower reading is believed once the file has said it twice, at least ten minutes apart, with nothing higher in between. Antigravity's come from `~/.gemini/antigravity-cli/statusline/.usage-cache.json`, which its status line (above) writes from the quota `agy` hands it: without that file there is no Antigravity limit. That statusline keeps each `agy` session's last reading and believes only one that moved, so a reset of the limit shows at once. No dollars are shown for Antigravity.
 - **Other machines:** the same script runs there through Herdr, with nothing installed. A machine that fails, or has no `node`, is shown as unreachable.
 - **Dev containers:** collected by default through Docker and counted under their projects. If Docker cannot answer, **Machines** shows the error for that machine. If you only run agents on the host, turn off **Collect devcontainer usage** in [Power Tools Settings](powertools-settings.md) → **Agent Usage**. The warning’s **Open settings** link jumps there when the settings mod is installed. On the next refresh, Docker is skipped on this computer and connected machines, and only host usage is shown. Previously collected container history is kept for when you turn collection back on.
 - **History:** Claude Code keeps its transcripts for 30 days, so the day totals are kept in `~/.local/state/herdr-usage/` on each machine, with each weekly window's readings.
