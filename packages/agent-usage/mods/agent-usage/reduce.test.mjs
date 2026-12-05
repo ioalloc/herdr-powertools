@@ -292,6 +292,44 @@ test('burning: each agent its own first rows, the rest counted', () => {
   assert.deepEqual(burning([], 3).claude, { rows: [], more: 0, moreTok: 0 });
 });
 
+test('Antigravity: its rows and its last hour weigh on the limit of their model\'s group alone', () => {
+  const agyWeek = (pct) => ({ week: { pct, resets, samples: [], trail: [], restarts: [] }, fiveHour: null, weeks: [] });
+  const agyRow = (o) => row({ agent: 'antigravity', where: 'host', cost: null, ...o });
+  const doc = {
+    ...here,
+    limits: { ...here.limits, antigravity: { at: now - 60_000, groups: { gemini: agyWeek(30), '3p': agyWeek(10) } } },
+    rows: [
+      ...here.rows,
+      agyRow({ d: day(0), h: 9, project: '/fixtures/u/a', model: 'gemini-4-neon', group: 'gemini', tk: 900 }),
+      agyRow({ d: day(0), h: 10, project: '/fixtures/u/b', model: 'gemini-4-neon', group: 'gemini', tk: 300 }),
+      agyRow({ d: day(0), h: 11, project: '/fixtures/u/c', model: 'claude-sonnet-5-5', group: '3p', tk: 500 }),
+      agyRow({ d: day(0), h: 12, project: '/fixtures/u/d', model: 'unknown', group: null, tk: 50 }),
+    ],
+    recent: [
+      ...here.recent,
+      { agent: 'antigravity', group: 'gemini', where: 'host', box: null, project: '/fixtures/u/a', cost15: 0, cost60: 0, n15: 1, n60: 2, tok60: 700, last: now - 5 * 60_000 },
+      { agent: 'antigravity', group: '3p', where: 'host', box: null, project: '/fixtures/u/a', cost15: 0, cost60: 0, n15: 0, n60: 1, tok60: 40, last: now - 30 * 60_000 },
+    ],
+  };
+  const d = prepare([{ machine: null, doc }], now);
+  // By tokens, having no cost: Gemini's two projects, Claude/GPT's one; a model of no group on neither.
+  const g = weekView(d, now, 'agy-gemini'), p = weekView(d, now, 'agy-3p');
+  assert.deepEqual([g.top, g.tok, g.cost], [['\n/fixtures/u/a', '\n/fixtures/u/b'], 1200, 0]);
+  assert.deepEqual([p.top, p.tok], [['\n/fixtures/u/c'], 500]);
+  // Claude's and Codex's own are as they were.
+  const alone = prepare([{ machine: null, doc: here }], now);
+  for (const id of ['claude', 'codex']) assert.deepEqual(weekView(d, now, id), weekView(alone, now, id));
+  // Burning now, by limit: the same project once for each group, apart.
+  const b = burning(d.recent, 3);
+  assert.deepEqual(b['agy-gemini'].rows.map((x) => [x.p, x.group, x.tok60]), [['\n/fixtures/u/a', 'gemini', 700]]);
+  assert.deepEqual(b['agy-3p'].rows.map((x) => [x.p, x.group, x.tok60]), [['\n/fixtures/u/a', '3p', 40]]);
+  assert.deepEqual([b.claude, b.codex], [burning(alone.recent, 3).claude, burning(alone.recent, 3).codex]);
+  assert.equal(b.antigravity, undefined);
+  // Models: one Antigravity group with its three models, no dollars.
+  const ag = rangeView(d, 'week', null, now, []).models.find((x) => x.agent === 'antigravity');
+  assert.deepEqual([ag.T, ag.cost, ag.list.map((m) => [m.id, m.T, m.priced])], [1750, 0, [['gemini-4-neon', 1200, false], ['claude-sonnet-5-5', 500, false], ['unknown', 50, false]]]);
+});
+
 test('the year: 53 weeks to this one, days ranked within their kind, the gap named', () => {
   const y = yearView(data, now);
   assert.equal(y.steps.length, 53 * 7);

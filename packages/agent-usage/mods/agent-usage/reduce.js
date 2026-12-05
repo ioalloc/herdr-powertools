@@ -147,6 +147,8 @@ export function prepare(docs, now) {
       rows.push({
         t: r.h === null || r.h === undefined ? null : hour(r.d, r.h), day: dm, a: r.agent, m: machine,
         box: r.where === "container" ? (r.box ?? "container") : null, p, model: r.model ?? "unknown", sub: !!r.sub,
+        // The group of its agent's limits its model is of (Antigravity's), else null.
+        g: typeof r.group === "string" ? r.group : null,
         n: r.n ?? 0, cost: priced ? r.cost : 0, priced, est: priced && r.cost > 0 && r.est === true ? r.cost : 0,
         // Tokens: input (uncached, for both agents: the collector takes Codex's cached input out of
         // its input), output, cache write, cache read; T is their total.
@@ -213,11 +215,12 @@ export function prepare(docs, now) {
   };
 }
 
-// One entry a project and agent: { p, agent, tok60, cost60, est, n15, n60, last }.
+// One entry a project and agent (and group of models, Antigravity's): { p, agent, group, tok60,
+// cost60, est, n15, n60, last }.
 function addRecent(map, p, x) {
-  const a = agentOf(x.agent), agent = a.id;
-  const k = `${agent}\n${p}`;
-  const o = map.get(k) ?? { p, agent, tok60: 0, cost60: 0, est: false, n15: 0, n60: 0, last: 0 };
+  const a = agentOf(x.agent), agent = a.id, group = typeof x.group === "string" ? x.group : null;
+  const k = `${agent}\n${group ?? ""}\n${p}`;
+  const o = map.get(k) ?? { p, agent, group, tok60: 0, cost60: 0, est: false, n15: 0, n60: 0, last: 0 };
   const cost = x.cost60 ?? 0;
   o.tok60 += x.tok60 ?? 0; o.cost60 += cost; o.n15 += x.n15 ?? 0; o.n60 += x.n60 ?? 0;
   if (cost > 0 && (x.est || a.estimate)) o.est = true;
@@ -225,14 +228,15 @@ function addRecent(map, p, x) {
   map.set(k, o);
 }
 
-// Each agent's Burning now: its first `most` projects of the last hour (by tokens), and what is
-// left as a count and tokens. → { <agent>: { rows, more, moreTok } }, every agent.
+// Each weekly limit's Burning now: the first `most` projects of the last hour (by tokens) of its
+// agent (and group of models), and what is left as a count and tokens. → { <limit>: { rows,
+// more, moreTok } }, every limit (Claude's and Codex's ids are their agents').
 export function burning(recent, most) {
   const out = {};
-  for (const { id: agent } of AGENTS) {
-    const mine = recent.filter((x) => x.agent === agent);
+  for (const l of LIMITS) {
+    const mine = recent.filter((x) => x.agent === l.agent && (!l.group || x.group === l.group));
     const rest = mine.slice(most);
-    out[agent] = { rows: mine.slice(0, most), more: rest.length, moreTok: rest.reduce((a, x) => a + x.tok60, 0) };
+    out[l.id] = { rows: mine.slice(0, most), more: rest.length, moreTok: rest.reduce((a, x) => a + x.tok60, 0) };
   }
   return out;
 }
@@ -244,10 +248,11 @@ function weigher(rows) {
   return (x) => x.T;
 }
 
-// The rows of one agent in [start, upto), hourly only (the week fits in the collector's hourly days).
-function windowRows(data, agent, start, upto) {
+// The rows that weigh on a weekly limit (its agent's, of its group of models) in [start, upto),
+// hourly only (the week fits in the collector's hourly days).
+function windowRows(data, l, start, upto) {
   const out = [];
-  for (const r of data.rows) if (r.a === agent && r.t !== null && r.t + HOUR_MS > start && r.t < upto) out.push(r);
+  for (const r of data.rows) if (r.a === l.agent && (!l.group || r.g === l.group) && r.t !== null && r.t + HOUR_MS > start && r.t < upto) out.push(r);
   return out;
 }
 
@@ -260,7 +265,7 @@ function rank(rows, w) {
 
 // One weekly limit (`id`: an agents.js LIMITS id), at `now`. `agent` is whose rows weigh on it.
 export function weekView(data, now, id) {
-  const { id: limit, agent } = limitOf(id);
+  const l = limitOf(id), { id: limit, agent } = l;
   const lim = limitSource(data.limits, limit);
   const week = lim?.week;
   const earlier = (Array.isArray(lim?.weeks) ? lim.weeks : [])
@@ -268,11 +273,11 @@ export function weekView(data, now, id) {
     .sort((a, b) => b.resets - a.resets).slice(0, 6).reverse().map((w) => ({ resets: w.resets, peak: w.peak }));
   // Without a reading the projects of the last seven days still get their colors.
   if (!week || week.pct == null || !week.resets || week.resets <= now) {
-    const rows = windowRows(data, agent, now - WEEK_MS, now);
+    const rows = windowRows(data, l, now - WEEK_MS, now);
     return { limit, agent, none: true, stale: week?.resets && week.resets <= now ? week.resets : null, top: rank(rows, weigher(rows)).slice(0, TOP).map(([k]) => k), fiveHour: lim?.fiveHour ?? null, at: lim?.at ?? null, earlier };
   }
   const end = week.resets, start = end - WEEK_MS, upto = Math.min(now, end);
-  const rows = windowRows(data, agent, start, upto);
+  const rows = windowRows(data, l, start, upto);
   const wt = weigher(rows);
   const ranked = rank(rows, wt);
   const top = ranked.slice(0, TOP).map(([k]) => k);

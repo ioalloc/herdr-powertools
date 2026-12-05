@@ -4,7 +4,7 @@ Keep an agent's terminal, the file it is changing, and the Git diff side by side
 
 ![Herdr Power Tools showing a weekly usage forecast, project folders and a Git graph](docs/images/power-tools.webp)
 
-**Agent support.** Agent Usage reads Claude Code and Codex, and Antigravity's limits. The optional Git commit-message writer can use Claude or Codex. The file editor, search, Git tools and the Spaces sidebar work with ordinary terminals. You can mark agents unread when Herdr recognizes their status.
+**Agent support.** Agent Usage reads Claude Code, Codex and Antigravity. The optional Git commit-message writer can use Claude or Codex. The file editor, search, Git tools and the Spaces sidebar work with ordinary terminals. You can mark agents unread when Herdr recognizes their status.
 
 [See the whole window](docs/images/overview.webp) · [Install and update](#install) · [Upgrading an earlier install](#upgrading-an-earlier-install)
 

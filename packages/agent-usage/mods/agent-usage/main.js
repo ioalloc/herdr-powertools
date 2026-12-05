@@ -48,7 +48,7 @@ import * as alias from "./alias.js";
 
 const HERE = () => `${appHome()}/mods/agent-usage`;
 const SNAPSHOT = () => `${home()}/.local/state/herdr-usage/view.json`;
-const SNAPSHOT_V = 7;
+const SNAPSHOT_V = 8; // 8: `recent` by weekly limit (Antigravity's by group)
 const collectDevcontainers = () => shared("agent-usage.collectDevcontainers") !== false;
 const SETTINGS_MOD = "powertools-settings";
 const SPINNER = "mods/workspace-chrome/spinner.svg";
@@ -1196,7 +1196,7 @@ export default class Usage extends View {
     el.child(head);
     const recent = this.snap.recent;
     if (!recent) return el.child(div().h(ROW_H).text_size(BODY).text_color(t.dim).child("Needs a newer collector."));
-    return el.child(this.burning(t, id, recent[limitOf(id).agent] ?? { rows: [], more: 0, moreTok: 0 }));
+    return el.child(this.burning(t, id, recent[id] ?? { rows: [], more: 0, moreTok: 0 }));
   }
 
   // Percent of a limit an hour for what its agent spent in the last hour, by the week's own rate.
@@ -1555,7 +1555,8 @@ export default class Usage extends View {
       const fold = small.length >= 2;
       for (const m of fold ? ms.filter((x, i) => i === 0 || x.share >= 0.01) : ms) {
         list.child(this.barRow(t, {
-          name: [div().min_w(0).truncate().child(m.name), ...(m.priced ? [] : [div().flex_none().text_size(LABEL).text_color(t.dim).child("no price")])],
+          // "no price" only where there are dollars to miss (not Antigravity's).
+          name: [div().min_w(0).truncate().child(m.name), ...(m.priced || agentOf(agent).dollars === false ? [] : [div().flex_none().text_size(LABEL).text_color(t.dim).child("no price")])],
           indent: CHILD, bar: m.share / top, part: m.share,
         }));
       }
@@ -1836,7 +1837,7 @@ export default class Usage extends View {
     const r = this.snap?.recent;
     if (!r) return 1;
     let most = 1;
-    for (const id of this.weekly()) { const b = r[limitOf(id).agent]; if (b) most = Math.max(most, b.rows.length + (b.more > 0 ? 1 : 0)); }
+    for (const id of this.weekly()) { const b = r[id]; if (b) most = Math.max(most, b.rows.length + (b.more > 0 ? 1 : 0)); }
     return most;
   }
 

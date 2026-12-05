@@ -11,6 +11,7 @@
 //   cache     its limits come from a file a statusline writes: the reading can grow old, and
 //             says how old it is
 //   estimate  its dollars are an estimate (marked "≈")
+//   dollars   false: its usage has no dollars at all (Antigravity's), so no model says "no price"
 //   herdr     whether a Herdr agent is this one (its program's key, or the app it reports); an
 //             agent without it takes every Herdr agent no other one claims
 //
@@ -28,7 +29,7 @@ export const AGENTS = [
   },
   // The icon is this mod's own, no one's mark: Herdr ships none for Antigravity.
   {
-    id: "antigravity", name: "Antigravity", icon: "mods/agent-usage/antigravity.svg", untitled: "Antigravity session", cache: true, estimate: false,
+    id: "antigravity", name: "Antigravity", icon: "mods/agent-usage/antigravity.svg", untitled: "Antigravity session", cache: true, estimate: false, dollars: false,
     herdr: (a) => a.program?.key === "agy" || a.program?.key === "antigravity" || /antigravity/i.test(a.app ?? ""),
   },
 ];

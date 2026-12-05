@@ -353,7 +353,7 @@ test('ripgrep, plain Node, no rg on PATH and the -e form give the same document'
 });
 
 test('document shape', () => {
-  assert.equal(base.v, 4);
+  assert.equal(base.v, 5);
   assert.equal(base.limits.antigravity, null); // no Antigravity statusline in this home
   assert.equal(base.at, NOW);
   assert.equal(base.tz, TZ);
@@ -1027,4 +1027,103 @@ test('Codex weeks: a temporary later reset does not hide the week that actually 
   }
   fs.unlinkSync(oldFile);
   assert.deepEqual(read().limits.codex.weeks, expected);
+});
+
+// ------------------------------------------------------------------ Antigravity's conversations
+
+const SQLITE = await import('node:sqlite').then((m) => m.DatabaseSync).catch(() => null);
+const NO_SQLITE = SQLITE ? false : 'no node:sqlite in this node';
+// Protobuf, as agy writes it: [field, number | string | Buffer] pairs.
+const pbVarint = (n) => { const out = []; do { let b = n % 128; n = Math.floor(n / 128); if (n > 0) b |= 0x80; out.push(b); } while (n > 0); return Buffer.from(out); };
+const pb = (fields) => Buffer.concat(fields.map(([f, v]) => {
+  if (typeof v === 'number') return Buffer.concat([pbVarint(f * 8), pbVarint(v)]);
+  const b = Buffer.isBuffer(v) ? v : Buffer.from(v);
+  return Buffer.concat([pbVarint(f * 8 + 2), pbVarint(b.length), b]);
+}));
+const pbTs = (ms) => pb([[1, Math.floor(ms / 1000)], [2, (ms % 1000) * 1e6]]);
+// A step's metadata: when it began (or, `endOnly`, only when it ended) and its model call's usage.
+const agyStepMeta = ({ ts, endOnly, num, in: i = 0, out = 0, cr = 0, cw = 0, rid }) => pb([
+  ...(endOnly ? [] : [[1, pbTs(ts - 4000)]]), [7, pbTs(ts)],
+  ...(num === undefined ? [] : [[9, pb([[1, num], [2, i], [3, out], ...(cw ? [[4, cw]] : []), ...(cr ? [[5, cr]] : []), [6, 24], [7, rid]])]]),
+  [11, num ?? 0],
+]);
+// A conversation's file: its workspace (none: no blob), the models it names, its steps.
+function writeAgyConv(home, id, { cwd, models = {}, steps }) {
+  const dir = path.join(home, '.gemini', 'antigravity-cli', 'conversations');
+  fs.mkdirSync(dir, { recursive: true });
+  const db = new SQLITE(path.join(dir, `${id}.db`));
+  db.exec('pragma journal_mode = wal');
+  db.exec('create table steps (idx integer primary key, step_type integer, metadata blob, step_payload blob)');
+  db.exec('create table gen_metadata (idx integer primary key, data blob)');
+  db.exec('create table trajectory_metadata_blob (id text primary key, data blob)');
+  if (cwd) db.prepare('insert into trajectory_metadata_blob values (?, ?)').run('main', pb([[1, pb([[1, `file://${cwd}`], [3, pb([[1, 'some/repo']])]])], [7, `file://${cwd}`]]));
+  Object.entries(models).forEach(([num, name], i) => db.prepare('insert into gen_metadata values (?, ?)').run(i, pb([[1, pb([[3, Number(num)], [19, name]])]])));
+  steps.forEach((s, i) => db.prepare('insert into steps values (?, ?, ?, ?)').run(i, s.type ?? 15, agyStepMeta(s), Buffer.from('not read')));
+  db.close();
+}
+function writeAgySummaries(home, list) {
+  const db = new SQLITE(path.join(home, '.gemini', 'antigravity-cli', 'conversation_summaries.db'));
+  db.exec('create table conversation_summaries (conversation_id text primary key, title text, parent_conversation_id text, workspace_uris text)');
+  for (const s of list) db.prepare('insert into conversation_summaries values (?, ?, ?, ?)').run(s.id, s.title ?? '', s.parent ?? '', JSON.stringify(s.cwd ? [`file://${s.cwd}`] : []));
+  db.close();
+}
+const AGY_A = 'a0000000-0000-0000-0000-00000000000a', AGY_B = 'b0000000-0000-0000-0000-00000000000b', AGY_C = 'c0000000-0000-0000-0000-00000000000c';
+function agyHome() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-agy-'));
+  // A: replies, a compaction (step 23), a call without tokens, a response seen twice.
+  writeAgyConv(home, AGY_A, { cwd: '/fixtures/agy/app', models: { 1532: 'gemini-4-neon' }, steps: [
+    { type: 14, ts: NOW - 31 * MIN },
+    { ts: NOW - 30 * MIN, num: 1532, in: 1000, out: 200, rid: 'r1' },
+    { type: 132, ts: NOW - 29 * MIN },
+    { ts: NOW - 10 * MIN, num: 1532, in: 300, out: 50, cr: 5000, rid: 'r2' },
+    { type: 23, ts: NOW - 5 * MIN, endOnly: true, num: 1532, in: 100, out: 40, cr: 9000, rid: 'r3' },
+    { ts: NOW - 4 * MIN, num: 1532, rid: 'r4' },
+    { ts: NOW - 3 * MIN, num: 1532, in: 300, out: 50, cr: 5000, rid: 'r2' },
+  ] });
+  // B: A's sub-agent, on a Claude model; its folder only in the summaries.
+  writeAgyConv(home, AGY_B, { models: { 1600: 'claude-sonnet-5-5' }, steps: [{ ts: NOW - 20 * MIN, num: 1600, in: 50, out: 10, cw: 7, rid: 's1' }] });
+  // C: three days ago, its model named nowhere.
+  writeAgyConv(home, AGY_C, { cwd: '/fixtures/agy/lib', steps: [{ ts: NOW - 3 * 86400000, num: 9999, in: 20, out: 5, rid: 'c1' }] });
+  writeAgySummaries(home, [{ id: AGY_A, title: 'Port the parser', cwd: '/fixtures/agy/app' }, { id: AGY_B, parent: AGY_A, cwd: '/fixtures/agy/app' }]);
+  return home;
+}
+
+test('Antigravity: every model call of its conversations, by project and its model\'s group of limits, without cost', { skip: NO_SQLITE }, () => {
+  const d = run(agyHome(), ['--no-state', '--no-devcontainers']);
+  assert.equal(d.v, 5);
+  const rows = d.rows.filter((r) => r.agent === 'antigravity').map(({ d: day, h, project, model, group, sub, n, in: i, out, cr, cw, cost }) => ({ day, h, project, model, group, sub, n, in: i, out, cr, cw, cost }));
+  assert.deepEqual(rows, [
+    { day: '2026-11-21', h: 13, project: '/fixtures/agy/lib', model: 'unknown', group: null, sub: false, n: 1, in: 20, out: 5, cr: 0, cw: 0, cost: null },
+    { day: '2026-11-24', h: 12, project: '/fixtures/agy/app', model: 'claude-sonnet-5-5', group: '3p', sub: true, n: 1, in: 50, out: 10, cr: 0, cw: 7, cost: null },
+    { day: '2026-11-24', h: 12, project: '/fixtures/agy/app', model: 'gemini-4-neon', group: 'gemini', sub: false, n: 3, in: 1400, out: 290, cr: 14000, cw: 0, cost: null },
+  ]);
+  // A sub-agent's calls are its parent's session: one session in app, one in lib.
+  assert.deepEqual(d.sessions.filter((s) => s.agent === 'antigravity').map((s) => [s.d, s.project, s.n]), [['2026-11-21', '/fixtures/agy/lib', 1], ['2026-11-24', '/fixtures/agy/app', 1]]);
+  const top = d.top.filter((x) => x.agent === 'antigravity');
+  assert.deepEqual(top.map((x) => [x.sessionId, x.title, x.project, x.n, x.tok, x.cost, x.model]), [
+    [AGY_A, 'Port the parser', '/fixtures/agy/app', 4, 15757, null, 'gemini-4-neon'],
+    [AGY_C, null, '/fixtures/agy/lib', 1, 25, null, 'unknown'],
+  ]);
+  assert.equal(top[0].sub, Math.round((67 / 15757) * 1e4) / 1e4);
+  // The last hour, apart by group: each its own limit's Burning now.
+  assert.deepEqual(d.recent.filter((x) => x.agent === 'antigravity').map(({ project, group, n60, n15, tok60, cost60 }) => ({ project, group, n60, n15, tok60, cost60 })), [
+    { project: '/fixtures/agy/app', group: 'gemini', n60: 3, n15: 2, tok60: 15690, cost60: 0 },
+    { project: '/fixtures/agy/app', group: '3p', n60: 1, n15: 0, tok60: 67, cost60: 0 },
+  ]);
+  assert.equal(d.took.antigravity, 'ok');
+  assert.equal(d.took.sources.find((s) => s.agent === 'antigravity').files, 3);
+});
+
+test('Antigravity: a file that is no conversation is left out and counted; Herdr\'s way of running the collector reads the same', { skip: NO_SQLITE }, () => {
+  const home = agyHome();
+  fs.writeFileSync(path.join(home, '.gemini', 'antigravity-cli', 'conversations', 'junk.db'), 'not a database');
+  const d = run(home, ['--no-state', '--no-devcontainers']);
+  assert.equal(d.took.antigravity, '1 of 4 unread');
+  const mine = (x) => ({ rows: x.rows.filter((r) => r.agent === 'antigravity'), top: x.top, recent: x.recent });
+  assert.equal(mine(d).rows.length, 3);
+  assert.deepEqual(mine(run(home, ['--no-state', '--no-devcontainers'], 'eval')), mine(d));
+  // A home without agy's folder has none of it.
+  const none = run(fs.mkdtempSync(path.join(os.tmpdir(), 'usage-noagy-')), ['--no-state', '--no-devcontainers']);
+  assert.equal(none.took.antigravity, undefined);
+  assert.equal(none.rows.length, 0);
 });

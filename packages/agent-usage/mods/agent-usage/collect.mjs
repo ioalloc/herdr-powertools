@@ -1,5 +1,5 @@
-// collect.mjs: token usage of Claude Code and Codex on this machine, and the limits of Claude,
-// Codex and Antigravity, as one JSON document.
+// collect.mjs: token usage of Claude Code, Codex and Antigravity on this machine, and their
+// limits, as one JSON document.
 //
 //   node collect.mjs [flags]
 //   node --input-type=module -e "$(cat collect.mjs)" -- [flags]
@@ -16,15 +16,17 @@
 //   --limits        only the limits statuslines write, Claude's and Antigravity's (their files and
 //                   limits.json): the sidebar widget's poll, which must cost no more than that
 //
-// Node >= 18, no dependencies. Prints one JSON document on stdout; errors go to
-// stderr with exit code 1. Missing sources are empty parts, never errors.
+// Node >= 18, no dependencies (Antigravity's usage needs node:sqlite, Node 22.13 or later). Prints
+// one JSON document on stdout; errors go to stderr with exit code 1. Missing sources are empty
+// parts, never errors.
 //
-// The document (v4: v3 and limits.antigravity):
+// The document (v5: v4 and Antigravity's rows, sessions, top and recent):
 //   rows      one per local day (and hour, for the last HOURLY_DAYS), agent, place, project, model
 //             and subagent flag: replies (n), tokens (in: uncached input, out, cr: cache read, cw:
 //             cache write) and cost in USD. Claude's cost is Claude Code's own; Codex's is an
 //             estimate from CODEX_PRICES (est: true), worked out when the document is printed, so
-//             a new price table re-prices the past. A model with no price has cost null.
+//             a new price table re-prices the past. A model with no price has cost null, and so
+//             has every Antigravity row, which has its model's `group` of limits too.
 //   sessions  sessions a day, per project
 //   limits    claude: the statusline's reading as believed (claudeStep), its trail, its restarts
 //             (resets of the limit inside the window) and earlier weeks; codex: the newest
@@ -33,8 +35,9 @@
 //             codexTrail) and the earlier weeks' peaks (weeks); antigravity: the reading of its
 //             statusline's file (agyLimits), each group of models with its week (as believed,
 //             agyStep: its trail, samples and restarts), its five hours and its earlier weeks
-//   top       the TOP_MOST biggest sessions by tokens of the last TOP_DAYS, both agents
-//   recent    what each project spent in the last 60 and 15 minutes (replies, tokens, cost)
+//   top       the TOP_MOST biggest sessions by tokens of the last TOP_DAYS, every agent
+//   recent    what each project spent in the last 60 and 15 minutes (replies, tokens, cost), by
+//             agent (and Antigravity's by `group`)
 //   older     Claude Code's own daily counts from before the first transcript
 //   punch, punchDays, took
 
@@ -42,8 +45,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
-const V = 4; // the document
+const V = 5; // the document
 const STATE_V = 1; // history.json and limits.json
 const TOP_DAYS = 31; // `top`: sessions whose last reply is this recent
 const TOP_MOST = 60;
@@ -762,6 +766,136 @@ class Collector {
   }
 }
 
+// ---------------------------------------------------------------- Antigravity
+//
+// agy keeps each conversation in a SQLite file of its own (WAL), <home>/.gemini/antigravity-cli/
+// conversations/<id>.db, its fields protobuf. Only these are read:
+//   steps.metadata   each step's; on a step that was a model call (a reply, type 15, and a
+//                    compaction of the context, 23), 9 is its usage: 1 the model's number, 2 input
+//                    not from the cache, 3 output (thinking included), 4 cache write (never seen),
+//                    5 cache read, 7 the response's id; 7 is when the step ended, 1 when it began
+//   gen_metadata     a call's model by name (1.19) and number (1.3): names the steps' numbers (a
+//                    compaction has no row there)
+//   trajectory_metadata_blob  1.1, the workspace's file:// URI: the conversation's folder
+//   conversation_summaries.db  a conversation's title, and a sub-agent's parent
+// Everything else in those files (messages, tools' settings) is never decoded. node:sqlite reads
+// them (Node 22.13 or later, else no Antigravity usage); its limits are its statusline's (agyLimits).
+
+// The fields of a protobuf message: field number -> [values], a varint as a Number (exact to 2^53),
+// a length-delimited field as a Buffer, fixed-width ones left out. null when it is no message.
+function pbFields(buf) {
+  const out = new Map();
+  let i = 0;
+  const varint = () => {
+    let r = 0, mul = 1, b;
+    do {
+      if (i >= buf.length) throw new Error('short');
+      b = buf[i++];
+      r += (b & 0x7f) * mul;
+      mul *= 128;
+    } while (b & 0x80);
+    return r;
+  };
+  try {
+    while (i < buf.length) {
+      const key = varint();
+      const f = Math.floor(key / 8), t = key % 8;
+      if (f === 0) return null;
+      let v;
+      if (t === 0) v = varint();
+      else if (t === 2) { const n = varint(); if (i + n > buf.length) return null; v = buf.subarray(i, i + n); i += n; }
+      else if (t === 1 || t === 5) { i += t === 1 ? 8 : 4; continue; }
+      else return null;
+      if (!out.has(f)) out.set(f, []);
+      out.get(f).push(v);
+    }
+  } catch { return null; }
+  return i === buf.length ? out : null;
+}
+const pbOne = (m, f) => (m ? m.get(f)?.[0] : undefined);
+const pbMsg = (m, f) => { const v = pbOne(m, f); return Buffer.isBuffer(v) ? pbFields(v) : null; };
+const pbStr = (m, f) => { const v = pbOne(m, f); return Buffer.isBuffer(v) ? v.toString('utf8') : null; };
+const pbNum = (m, f) => { const v = pbOne(m, f); return typeof v === 'number' ? v : 0; };
+const pbTime = (m, f) => { const t = pbMsg(m, f); const s = pbNum(t, 1); return s > 0 ? s * 1000 + Math.floor(pbNum(t, 2) / 1e6) : null; };
+const blob = (x) => (x instanceof Uint8Array ? Buffer.from(x.buffer, x.byteOffset, x.byteLength) : Buffer.alloc(0));
+
+// A model's group of Antigravity's limits: Gemini's, or Claude and GPT's ('3p'). null unknown.
+const agyGroup = (model) => (model === 'unknown' ? null : /^gemini/i.test(model) ? 'gemini' : '3p');
+
+// node:sqlite, without the warning older Nodes give for it. null without it.
+async function sqlite() {
+  const warn = process.emitWarning;
+  process.emitWarning = (w, ...rest) => (/sqlite/i.test(String(w?.message ?? w)) ? undefined : warn.call(process, w, ...rest));
+  try { return (await import('node:sqlite')).DatabaseSync ?? null; } catch { return null; } finally { process.emitWarning = warn; }
+}
+
+// Antigravity's conversations on this machine: { status, files, bytes, convs: [{ id, parent, title,
+// cwd, msgs: [{ id, ts, model, group, in, out, cr, cw }] }] }, or null without its folder.
+async function agyUsage(home) {
+  const root = path.join(home, '.gemini', 'antigravity-cli');
+  const dir = path.join(root, 'conversations');
+  let names;
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.db')).sort(); } catch { return null; }
+  let bytes = 0;
+  for (const n of names) { try { bytes += fs.statSync(path.join(dir, n)).size; } catch {} }
+  const res = { status: 'ok', files: names.length, bytes, convs: [] };
+  if (!names.length) return res;
+  const DatabaseSync = await sqlite();
+  if (!DatabaseSync) return { ...res, status: 'no node:sqlite' };
+  const read = (file, fn) => { const db = new DatabaseSync(file, { readOnly: true }); try { return fn(db); } finally { db.close(); } };
+  const fromUri = (u) => { try { return typeof u === 'string' && u.startsWith('file://') ? fileURLToPath(u) : null; } catch { return null; } };
+  const summaries = new Map();
+  try {
+    read(path.join(root, 'conversation_summaries.db'), (db) => {
+      for (const r of db.prepare('select conversation_id, title, parent_conversation_id, workspace_uris from conversation_summaries').all()) {
+        let ws = null;
+        try { ws = JSON.parse(r.workspace_uris); } catch {}
+        summaries.set(r.conversation_id, { title: r.title || null, parent: r.parent_conversation_id || null, cwd: Array.isArray(ws) ? fromUri(ws[0]) : null });
+      }
+    });
+  } catch {}
+  const modelNames = new Map(); // model number -> name, of every conversation
+  let failed = 0;
+  for (const n of names) {
+    const id = n.slice(0, -3);
+    try {
+      read(path.join(dir, n), (db) => {
+        let cwd = null;
+        for (const r of db.prepare('select data from trajectory_metadata_blob').all()) {
+          const m = pbFields(blob(r.data));
+          cwd = fromUri(pbStr(pbMsg(m, 1), 1)) ?? fromUri(pbStr(m, 7));
+          if (cwd) break;
+        }
+        for (const r of db.prepare('select data from gen_metadata').all()) {
+          const g = pbMsg(pbFields(blob(r.data)), 1);
+          const num = pbNum(g, 3) || pbNum(pbMsg(g, 4), 1), name = pbStr(g, 19);
+          if (num && name) modelNames.set(num, name);
+        }
+        const msgs = [];
+        const seen = new Set();
+        for (const r of db.prepare('select idx, metadata from steps where metadata is not null order by idx').all()) {
+          const meta = pbFields(blob(r.metadata));
+          const u = pbMsg(meta, 9);
+          if (!u) continue;
+          const m = { id: pbStr(u, 7) || `#${r.idx}`, ts: pbTime(meta, 7) ?? pbTime(meta, 1), num: pbNum(u, 1) || pbNum(meta, 11), in: pbNum(u, 2), out: pbNum(u, 3), cw: pbNum(u, 4), cr: pbNum(u, 5) };
+          if (m.ts === null || seen.has(m.id) || m.in + m.out + m.cw + m.cr === 0) continue;
+          seen.add(m.id);
+          msgs.push(m);
+        }
+        const s = summaries.get(id);
+        res.convs.push({ id, parent: s?.parent ?? null, title: s?.title ?? null, cwd: cwd ?? s?.cwd ?? null, msgs });
+      });
+    } catch { failed++; } // one being written, or no conversation: read at the next collection
+  }
+  for (const c of res.convs) for (const m of c.msgs) {
+    m.model = modelNames.get(m.num) ?? 'unknown';
+    m.group = agyGroup(m.model);
+    delete m.num;
+  }
+  if (failed) res.status = `${failed} of ${names.length} unread`;
+  return res;
+}
+
 // ---------------------------------------------------------------- projects
 
 function herdrWorktrees(home) {
@@ -972,6 +1106,10 @@ function finish(col, sources, home, now) {
     if (cwd && st.src.where === 'host') raws.push({ path: cwd, where: st.src.where });
   }
 
+  // --- Antigravity: its conversations' folders
+  const aconvs = col.agy?.convs ?? [];
+  for (const c of aconvs) if (c.cwd) raws.push({ path: c.cwd, where: 'host' });
+
   const mapProject = projectMapper(raws, wt);
 
   // --- Claude cost
@@ -1005,9 +1143,14 @@ function finish(col, sources, home, now) {
   const add = (base, m, cost, sessionId) => {
     const { d, h, dow } = localParts(m.ts);
     if (m.ts > now - RECENT_MS && m.ts <= now + RECENT_SHORT_MS) {
-      const k = JSON.stringify([base.agent, base.where, base.box, base.project]);
+      // Antigravity's apart by group of models, each its own limit's.
+      const k = JSON.stringify([base.agent, base.where, base.box, base.project, base.group ?? null]);
       let x = recent.get(k);
-      if (!x) { x = { agent: base.agent, where: base.where, box: base.box, project: base.project, cost15: 0, cost60: 0, n15: 0, n60: 0, tok60: 0, last: 0, ...(base.agent === 'codex' ? { est: true } : {}) }; recent.set(k, x); }
+      if (!x) {
+        x = { agent: base.agent, where: base.where, box: base.box, project: base.project, ...(base.group !== undefined ? { group: base.group } : {}),
+          cost15: 0, cost60: 0, n15: 0, n60: 0, tok60: 0, last: 0, ...(base.agent === 'codex' ? { est: true } : {}) };
+        recent.set(k, x);
+      }
       const n = m.count ?? 1;
       // Codex's rows are priced when the document is printed; its recent cost is priced here.
       const rc = cost ?? (base.agent === 'codex' ? codexCost(m.model, m) : null);
@@ -1132,6 +1275,38 @@ function finish(col, sources, home, now) {
     for (const [k, v] of [...x.models].sort((a, b) => (a[0] < b[0] ? -1 : 1))) if (v > most) { most = v; model = k; }
     const { models, subTok, ...rest } = x;
     tops.push({ ...rest, model, cost: x.cost === null ? null : round6(x.cost), est: true, sub: x.tok > 0 ? Math.round((subTok / x.tok) * 1e4) / 1e4 : 0 });
+  }
+
+  // An Antigravity session is its conversation and its sub-agents' (conversations with it as their
+  // parent), with its title and folder. Its rows have their model's group; no cost.
+  const atops = new Map();
+  for (const c of aconvs) {
+    const sub = !!c.parent;
+    const project = mapProject(c.cwd || '/');
+    const sid = `agy:${c.parent || c.id}`;
+    let x = atops.get(sid);
+    if (!x) {
+      x = { agent: 'antigravity', sessionId: c.parent || c.id, project, where: 'host', box: null, title: null,
+        first: Infinity, last: -Infinity, n: 0, tok: 0, subTok: 0, cost: null, models: new Map() };
+      atops.set(sid, x);
+    }
+    if (!sub) { x.project = project; x.title = c.title; }
+    for (const m of c.msgs) {
+      add({ agent: 'antigravity', where: 'host', box: null, project, group: m.group }, { ...m, sub }, null, sid);
+      const tok = tokSum(m);
+      x.n++; x.tok += tok; if (sub) x.subTok += tok;
+      x.models.set(m.model, (x.models.get(m.model) || 0) + tok);
+      if (m.ts < x.first) x.first = m.ts;
+      if (m.ts > x.last) x.last = m.ts;
+    }
+  }
+  for (const x of [...atops.keys()].sort().map((k) => atops.get(k))) {
+    if (!x.n) continue;
+    let model = null;
+    let most = -1;
+    for (const [k, v] of [...x.models].sort((a, b) => (a[0] < b[0] ? -1 : 1))) if (v > most) { most = v; model = k; }
+    const { models, subTok, ...rest } = x;
+    tops.push({ ...rest, model, sub: x.tok > 0 ? Math.round((subTok / x.tok) * 1e4) / 1e4 : 0 });
   }
 
   // --- Codex limits: the newest event carrying them, replays of other files' events left out, and
@@ -1648,6 +1823,7 @@ async function main(argv) {
     }
   }
 
+  col.agy = await agyUsage(home);
   const res = finish(col, sources, home, now);
   const limits = claudeLimits(home);
   const agy = agyLimits(home);
@@ -1696,8 +1872,11 @@ async function main(argv) {
       bad: col.bad,
       sources: [
         ...sources.filter((s) => s.files.length).map((s) => ({ agent: s.agent, where: s.where, box: s.box, files: s.files.length, bytes: s.bytes, ...(s.via ? { via: s.via } : {}) })),
+        ...(col.agy?.files ? [{ agent: 'antigravity', where: 'host', box: null, files: col.agy.files, bytes: col.agy.bytes }] : []),
         ...(dk?.entries ?? []),
       ],
+      // Antigravity's conversations: "ok", "no node:sqlite", or how many were unread
+      ...(col.agy ? { antigravity: col.agy.status } : {}),
       // "ok", "absent" (no docker on PATH), "timeout", or the first line of docker's error
       ...(dk ? { docker: dk.status, dockerMs: dk.ms } : {}),
     },
