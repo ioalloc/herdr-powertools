@@ -20,7 +20,7 @@
 //               version, limit and size; side() is its agent's Burning now and what 1% costs
 //
 // The agents and their weekly limits are agents.js's tables (AGENTS, LIMITS), drawn in their
-// order: Claude, then Codex. A weekly view, a chart, a ruler and a forecast are a limit's (its
+// order: Claude, Codex, then Antigravity. A weekly view, a chart, a ruler and a forecast are a limit's (its
 // LIMITS id); Burning now, the model groups and a Herdr agent's kind are an agent's.
 //   toolbar()   the range tabs and the range's figures
 //   projects(), middle() (bars, biggest sessions), models() and machines(): the model groups
@@ -40,7 +40,7 @@ import { View, div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { exec, readTextFile, writeTextFile, home, appHome, checking, machines, spaces, panes, agents, theme, settings, shared, setShared, run, props, nextCommand, openOverlay, closeOverlay, window as app } from "herdr";
 import { prepare, weekView, shortWindows, rangeView, yearView, burning, tokens, weekSpan, RANGES, WEEKDAYS, MONTHS, SCRATCH_KEY, YEAR_WEEKS, COLORS, TOP, shiftDay } from "./reduce.js";
-import { AGENTS, LIMITS, agentOf, limitOf, herdrAgent } from "./agents.js";
+import { AGENTS, LIMITS, agentOf, limitOf, limitSource, herdrAgent } from "./agents.js";
 import { HOUR_MS, localMidnight, nextLocalMidnight, usableStart, WEEK_MS, evenAt } from "./pace.js";
 import { verdict, limitBlock, paceWords, levelColor, dayWord, clock, dur, dryAt, byDanger, shortWhen as whenShort } from "./limits.js";
 import Glance, { agentIcon, publishLimits } from "./glance.js";
@@ -83,8 +83,8 @@ const LABEL = 11.5, BODY = 13, SECTION = 15, FIGURE = 20, HEADLINE = 28;
 const ROW_H_ = 20;
 const PAD = 24;
 const HEAD_H = 44;
-// The verdict: its height, the colored bar at its left included.
-const HEADLINE_H = 76, STACKED_HEADLINE_H = 112;
+// The verdict: its height, the colored bar at its left included; stacked, two, and each one more.
+const HEADLINE_H = 76, STACKED_HEADLINE_H = 112, STACKED_NOTE_H = 50;
 // A ruler: its name row, the bar, the ruler under it; the space between two.
 const NAME_H = 24, BAR_H = 26, TICKS_H = 14, RULER_GAP = 10;
 const RULER_H = NAME_H + 4 + BAR_H + 5 + TICKS_H;
@@ -99,9 +99,11 @@ const AXIS_W = 40, AXIS_B = 20, CHART_T = 6, CHART_R = 8;
 // Zone two: the toolbar, the columns' least and most height, the bars' height and the gutter for
 // their amounts.
 const TOOLBAR_H = 10 + 34, LOWER_MIN = 290, LOWER_MAX = 380, BARS_H = 100, BAR_GUTTER = 44;
-// Widths, px at zoom 1, below which the charts take turns, the lower zone has two columns and the
-// year two rows, and the toolbar leaves out the tokens' split.
-const WIDE_CHARTS = 900, THREE_COLUMNS = 1000, YEAR_ONE_ROW = 1000, TOOLBAR_SPLIT = 1060;
+// Widths, px at zoom 1, below which the charts take turns (and the forecasts stack: two, three,
+// four and more), the lower zone has two columns and the year two rows, and the toolbar leaves out
+// the tokens' split.
+const WIDE_CHARTS = 900, WIDE_CHARTS_3 = 1150, WIDE_CHARTS_4 = 1500, THREE_COLUMNS = 1000, YEAR_ONE_ROW = 1000, TOOLBAR_SPLIT = 1060;
+const sideBySide = (n) => (n > 3 ? WIDE_CHARTS_4 : n > 2 ? WIDE_CHARTS_3 : WIDE_CHARTS);
 // The row grammar.
 const ROW_H = ROW_H_, TRACK_W = 44, TOK_W = 52, USD_W = 62, SHARE_W = 36, SPARK_W = 56, SPARK_H = 14;
 // The calendar: a cell's least and most pitch, the gap after a cell; the day labels; the year's
@@ -375,7 +377,7 @@ export default class Usage extends View {
       // first, then by the others' top projects: those that ate a point or more of it (a limit
       // at 1% would otherwise take colors from the range's biggest projects).
       const weeks = {};
-      for (const l of LIMITS) if (l === LIMITS[0] || data.limits[l.agent]) weeks[l.id] = weekView(data, now, l.id);
+      for (const l of LIMITS) if (l === LIMITS[0] || limitSource(data.limits, l.id)) weeks[l.id] = weekView(data, now, l.id);
       await cx.sleep(0);
       const order = byDanger(Object.values(weeks).map((w) => ({ w, block: w.none ? null : limitBlock(w.pct, w.end, WEEK_MS, now) })));
       const claims = [];
@@ -638,13 +640,15 @@ export default class Usage extends View {
       const b = limitBlock(w.pct, w.end, WEEK_MS, now);
       if (!b) continue;
       verdicts.push({ limit: l.id, agent: l.agent, level: b.level, ...verdict(l.name, b, w.burst, now) });
-      rulers.push({ id: `${l.id}-week`, limit: l.id, agent: l.agent, week: true, name: `${l.name} week`, plan: plan(s?.plans?.[l.agent]), block: b, view: w });
+      // A group's ruler says its agent where Codex's says its plan.
+      rulers.push({ id: `${l.id}-week`, limit: l.id, agent: l.agent, week: true, name: `${l.name} week`, plan: l.group ? agentOf(l.agent).name : plan(s?.plans?.[l.agent]), block: b, view: w });
     }
-    // The shorter windows, when there is a reading of one.
+    // The shorter windows, when there is a reading of one, named by their weekly limit.
     for (const x of s?.shorts ?? []) {
       const b = limitBlock(x.pct, x.resets, x.windowMs, now);
-      const name = agentOf(x.agent).name;
-      if (b) rulers.push({ id: x.id, limit: x.limit, agent: x.agent, week: false, name: x.windowMs === 5 * HOUR_MS ? `${name} 5 hours` : `${name} ${dur(x.windowMs)}`, plan: null, block: b, windowMs: x.windowMs });
+      const l = x.limit ? limitOf(x.limit) : null;
+      const name = l ? l.name : agentOf(x.agent).name;
+      if (b) rulers.push({ id: x.id, limit: x.limit, agent: x.agent, week: false, name: x.windowMs === 5 * HOUR_MS ? `${name} 5 hours` : `${name} ${dur(x.windowMs)}`, plan: l?.group ? agentOf(x.agent).name : null, block: b, windowMs: x.windowMs });
     }
     const weekly = rulers.filter((r) => r.week);
     const worst = byDanger(weekly)[0]?.limit ?? Object.keys(weeks)[0] ?? LIMITS[0].id;
@@ -661,7 +665,10 @@ export default class Usage extends View {
 
   // How old an agent's reading is, in ms, when a statusline's file gives it (an agent's
   // `cache`); null without one, or for an agent whose readings come with its replies.
-  readAt(agent) { return agentOf(agent).cache ? this.snap?.weeks?.[LIMITS.find((l) => l.agent === agent)?.id]?.at ?? null : null; }
+  readAt(agent) {
+    if (!agentOf(agent).cache) return null;
+    return LIMITS.filter((l) => l.agent === agent).map((l) => this.snap?.weeks?.[l.id]?.at).find((at) => at != null) ?? null;
+  }
   age(agent) { const at = this.readAt(agent); return at ? Date.now() - at : null; }
 
   // ---------------------------------------------------------------- header
@@ -706,7 +713,8 @@ export default class Usage extends View {
     const notes = this.reading().verdicts;
     const row = (lay.stackNotes ? v_flex() : h_flex()).flex_none().min_h(lay.headlineH)
       .px(PAD).pt(6).pb(10).gap(lay.stackNotes ? 8 : CHART_GAP);
-    const size = lay.stackNotes ? 19 : lay.W >= 1100 ? HEADLINE : 22;
+    // Three forecasts or more side by side: the smaller size, or they wrap.
+    const size = lay.stackNotes ? 19 : notes.length <= 2 && lay.W >= 1100 ? HEADLINE : 22;
     const draw = (v) => {
       const stale = (this.age(v.agent) ?? 0) > STALE_DIM;
       const note = h_flex().min_w(0).gap(10)
@@ -1721,13 +1729,17 @@ export default class Usage extends View {
       const hw = this.hoverWeek;
       const said = hw ? `${groups.length > 1 ? `${limitOf(hw.limit).name}, ` : ""}${weekSpan(hw.resets)}: ${hw.peak >= 100 ? "ran dry" : `${Math.round(hw.peak)}%`}` : null;
       ew = v_flex().flex_1().min_w(0).child(this.title("Earlier weeks", said, t));
-      const h = groups.length === 1 ? 2 * EARLIER_H + 8 : EARLIER_H;
-      // One pitch for both rows, from the room between the label and the percentage and the
-      // longer row, so the rows' weeks line up from the newest.
-      const areaW = Math.max(EARLIER_PITCH_MIN, lay.earlierW - EARLIER_LABEL - 8 - 6 - EARLIER_PCT);
+      // The rows share one height, that of two rows of EARLIER_H: one row is twice as tall.
+      const h = (2 * EARLIER_H + 8 - (groups.length - 1) * 8) / groups.length;
+      // One label column for every row, as wide as the longest name needs (EARLIER_LABEL at the
+      // least: the icon, its gap and the name).
+      const labelW = Math.max(EARLIER_LABEL, ...groups.map(([id]) => Math.ceil(12 + 6 + textW(limitOf(id).name, LABEL))));
+      // One pitch for every row, from the room between the label and the percentage and the
+      // longest row, so the rows' weeks line up from the newest.
+      const areaW = Math.max(EARLIER_PITCH_MIN, lay.earlierW - labelW - 8 - 6 - EARLIER_PCT);
       const most = Math.min(Math.max(...groups.map(([, e]) => e.length)), Math.floor(areaW / EARLIER_PITCH_MIN));
       const pitch = Math.min(areaW / most, EARLIER_BAR_MAX / 0.7);
-      groups.forEach(([id, earlier], i) => ew.child(this.earlierWeeks(t, id, earlier.slice(-most), h, pitch).when(i > 0, (d) => d.mt(8))));
+      groups.forEach(([id, earlier], i) => ew.child(this.earlierWeeks(t, id, earlier.slice(-most), h, pitch, labelW).when(i > 0, (d) => d.mt(8))));
     }
     if (lay.yearOne) {
       const row = h_flex().items_start().gap(YEAR_GAP).child(cal).child(recs);
@@ -1743,7 +1755,7 @@ export default class Usage extends View {
   // ended, `h` px tall, `pitch` apart, the newest against the percentage. A week that ran dry
   // has a cap in the foreground color on its bar, so it doesn't differ from a tight one by color
   // alone. The pointer on a week names it in the title (hoverWeek).
-  earlierWeeks(t, id, shown, h, pitch) {
+  earlierWeeks(t, id, shown, h, pitch, labelW) {
     const l = limitOf(id);
     const bw = Math.max(4, Math.min(EARLIER_BAR_MAX, Math.round(pitch * 0.7)));
     // Each week a bar on a track of the full height, so a low week reads as low.
@@ -1763,7 +1775,7 @@ export default class Usage extends View {
     });
     const last = shown[shown.length - 1];
     return h_flex().h(h).items_end().text_size(LABEL)
-      .child(h_flex().w(EARLIER_LABEL).flex_none().gap(6).items_center().text_color(t.muted).child(agentIcon(l.agent, 12)).child(div().child(l.name)))
+      .child(h_flex().w(labelW).flex_none().gap(6).items_center().text_color(t.muted).child(agentIcon(l.agent, 12)).child(div().child(l.name)))
       .child(div().flex_1().min_w(8))
       .child(area)
       .child(div().w(EARLIER_PCT).ml(6).flex_none().text_right().text_color(t.dim).font_family(MONO).child(`${Math.round(last.peak)}%`));
@@ -1802,8 +1814,9 @@ export default class Usage extends View {
     const yearH = 1 + 10 + 15 + 7 * pitch + 5 + 14 + 10 + (yearOne ? 0 : 14 + 28 + 3 * ROW_H);
     const three = W >= THREE_COLUMNS;
     const burn = this.burnLines();
-    const stackNotes = W < WIDE_CHARTS && this.reading().verdicts.length > 1;
-    const headlineH = stackNotes ? STACKED_HEADLINE_H : HEADLINE_H;
+    const notes = this.reading().verdicts.length;
+    const stackNotes = notes > 1 && W < sideBySide(notes);
+    const headlineH = stackNotes ? STACKED_HEADLINE_H + (notes - 2) * STACKED_NOTE_H : HEADLINE_H;
     const one = HEAD_H + headlineH + rulersH + CHART_FIXED + burnH(burn) + (this.failed ? 36 : 0);
     const spare = H - one - 1 - TOOLBAR_H - yearH;
     let chart, lower;
@@ -1814,7 +1827,7 @@ export default class Usage extends View {
       chart = clamp(H - one - 6, CHART_MIN, CHART_MAX - 20);
       lower = LOWER_MIN;
     }
-    return { W, H, stackNotes, headlineH, wide: W >= WIDE_CHARTS, three, yearOne, pitch, earlierW, chart, lower, burn };
+    return { W, H, stackNotes, headlineH, wide: W >= sideBySide(this.weekly().length), three, yearOne, pitch, earlierW, chart, lower, burn };
   }
 
   // Burning now's lines, the same for every chart: as many as the fuller agent has (its rows and
@@ -1823,7 +1836,7 @@ export default class Usage extends View {
     const r = this.snap?.recent;
     if (!r) return 1;
     let most = 1;
-    for (const agent of this.weekly()) { const b = r[agent]; if (b) most = Math.max(most, b.rows.length + (b.more > 0 ? 1 : 0)); }
+    for (const id of this.weekly()) { const b = r[limitOf(id).agent]; if (b) most = Math.max(most, b.rows.length + (b.more > 0 ? 1 : 0)); }
     return most;
   }
 

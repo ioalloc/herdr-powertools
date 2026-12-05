@@ -2,24 +2,27 @@
 // the dialog.
 //
 // They never run a collection. Every TICK, while Herdr is the active app, they run the collector's
-// limits step for Claude (`collect.mjs --limits`: the statusline's cache file, a few hundred
-// bytes, and limits.json, so the widget believes what the dialog does, a reset of the limit
-// too); without node, they read the cache file and its age themselves. Every CODEX_EVERY, one
-// small `sh` (CODEX_READ) prints the last rate_limits lines of the newest Codex session file, and
-// without one the dialog's snapshot stands in. Every dashboard collection publishes its limits
-// to the widget. Its refresh button reads both agents immediately using the same light poll.
+// limits step for Claude and Antigravity (`collect.mjs --limits`: their statuslines' cache files,
+// a few hundred bytes each, and limits.json, so the widget believes what the dialog does, a reset
+// of the limit too); without node, they read the cache files (and Claude's age) themselves. Of
+// Antigravity's, the newer of that and the dialog's stands: its statusline may be on another
+// machine, which only a collection reads. Every CODEX_EVERY, one small `sh` (CODEX_READ) prints
+// the last rate_limits lines of the newest Codex session file, and without one the dialog's
+// snapshot stands in. Every dashboard collection publishes its limits to the widget. Its refresh
+// button reads every agent immediately using the same light poll.
 //
 // Each agent has a row for its most urgent window. Hovering previews its forecast in the shared
-// footer. The rail keeps both icons and percentages, with the full reading on hover.
+// footer. The rail keeps every icon and percentage, with the full reading on hover.
 
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { readTextFile, exec, home, appHome, theme, settings, layout, run, checking, agents, shared, setShared, window as app } from "herdr";
-import { fromCache, codexLast, codexPick, sampledCodexWeek, widgetRows, widgetForecast, levelColor } from "./limits.js";
-import { WEEK_MS } from "./pace.js";
-import { agentOf } from "./agents.js";
+import { fromCache, agyReading, agyFromCache, codexLast, codexPick, sampledCodexWeek, widgetRows, widgetForecast, levelColor } from "./limits.js";
+import { WEEK_MS, HOUR_MS } from "./pace.js";
+import { LIMITS, agentOf } from "./agents.js";
 
 const CACHE = () => `${home()}/.claude/statusline/.usage-cache.json`;
+const AGY_CACHE = () => `${home()}/.gemini/antigravity-cli/statusline/.usage-cache.json`;
 const COLLECT = () => `${appHome()}/mods/agent-usage/collect.mjs`;
 // The limits step waits for the state folder's lock while a collection holds it (up to 15 s).
 const LIMITS_TIMEOUT = 20_000;
@@ -62,11 +65,32 @@ function snapshotCodex(s) {
   };
 }
 
+// The dialog's reading of an agent whose limits are by group of models (Antigravity's), from its
+// snapshot: each group's weekly view and its five hours. null without one.
+function snapshotGroups(s, agent) {
+  const groups = {};
+  let at = null;
+  for (const l of LIMITS.filter((x) => x.agent === agent && x.group)) {
+    const w = s?.weeks?.[l.id];
+    const f = (s?.shorts ?? []).find((x) => x.limit === l.id && x.windowMs === 5 * HOUR_MS);
+    if (!w && !f) continue;
+    if (w?.at != null) at = Math.max(at ?? 0, w.at);
+    groups[l.group] = {
+      week: w && !w.none ? { pct: w.pct, resets: w.end, samples: w.samples ?? [], at: w.at } : null,
+      fiveHour: f ? { pct: f.pct, resets: f.resets } : null,
+    };
+  }
+  return Object.keys(groups).length ? { at, groups } : null;
+}
+
+// Of two readings, the newer.
+const newer = (a, b) => (!a ? b ?? null : !b ? a : (a.at ?? 0) >= (b.at ?? 0) ? a : b);
+
 export function publishLimits(s) {
   if ((shared(DASHBOARD_LIMITS)?.at ?? 0) >= s.at) return;
   const w = s.weeks.claude;
   const claude = w?.at != null ? { at: w.at, pct: w.pct ?? null, resets: w.end ?? null, samples: w.samples ?? [], fiveHour: w.fiveHour ?? null } : null;
-  setShared(DASHBOARD_LIMITS, { at: s.at, claude, codex: snapshotCodex(s) });
+  setShared(DASHBOARD_LIMITS, { at: s.at, claude, codex: snapshotCodex(s), antigravity: snapshotGroups(s, "antigravity") });
 }
 
 export default class Glance {
@@ -76,6 +100,7 @@ export default class Glance {
     this.codex = null;     // { week, short }: the session file's or the snapshot's, by codexPick
     this.codexKeep = { week: null, short: null }; // codexPick's held readings and resets, by kind
     this.codexAt = 0;
+    this.agy = null;       // Antigravity's: { at, groups }, the newer of the poll's and the dialog's
     this.dashboardAt = 0;
     this.pollId = 0;
     this.refreshing = false;
@@ -97,6 +122,7 @@ export default class Glance {
     this.reading = update.claude;
     this.codex = update.codex;
     this.codexAt = update.at;
+    this.agy = newer(update.antigravity ?? null, this.agy);
     return this.updateShown(now);
   }
 
@@ -112,7 +138,8 @@ export default class Glance {
     const dashboardAt = this.dashboardAt;
     try {
       const checkCodex = forceCodex || now - this.codexAt >= CODEX_EVERY;
-      const [local, codex] = await Promise.all([this.readClaude(), checkCodex ? this.readCodex() : this.codex]);
+      const [lim, codex] = await Promise.all([this.readLimits(), checkCodex ? this.readCodex() : this.codex]);
+      const local = lim.claude;
       if (this.syncDashboard(Date.now())) cx.notify();
       // A dashboard collection or a manual refresh can finish while a poll is in flight.
       if (id !== this.pollId || dashboardAt !== this.dashboardAt) return;
@@ -124,6 +151,7 @@ export default class Glance {
         if (local.resets === collected?.resets) local.pct = Math.max(local.pct, collected.pct);
         this.reading = local;
       } else this.reading = collected ?? null;
+      this.agy = newer(lim.antigravity, shared(DASHBOARD_LIMITS)?.antigravity ?? null);
       this.codex = codex;
       if (checkCodex) this.codexAt = now;
       if (this.updateShown(Date.now())) cx.notify();
@@ -136,7 +164,7 @@ export default class Glance {
   }
 
   updateShown(now) {
-    const shown = widgetRows({ claude: this.reading, codex: this.codex }, now);
+    const shown = widgetRows({ claude: this.reading, codex: this.codex, antigravity: this.agy }, now);
     const sig = JSON.stringify(shown);
     if (sig === this.sig) return false;
     this.sig = sig;
@@ -144,18 +172,27 @@ export default class Glance {
     return true;
   }
 
-  // Claude's reading: the collector's limits step, else the cache file alone (the highest of the
-  // window, fromCache).
-  async readClaude() {
+  // Claude's and Antigravity's readings: the collector's limits step, else their cache files alone
+  // (Claude's the highest of the window, fromCache; Antigravity's as its statusline believes it).
+  // → { claude, antigravity }
+  async readLimits() {
     try {
       const r = await exec("node", [COLLECT(), "--limits"], { timeout: LIMITS_TIMEOUT });
-      const c = r.code === 0 ? JSON.parse(r.stdout)?.limits?.claude : undefined;
-      if (c === null) return null;
-      if (c && typeof c === "object") {
-        const w = c.week;
-        return w && w.pct != null ? { pct: w.pct, resets: w.resets, samples: w.samples ?? [], fiveHour: c.fiveHour ?? null, at: c.at ?? null, checked: true } : null;
+      const lim = r.code === 0 ? JSON.parse(r.stdout)?.limits : undefined;
+      if (lim && typeof lim === "object") {
+        const c = lim.claude, w = c?.week;
+        const claude = c && typeof c === "object" && w && w.pct != null
+          ? { pct: w.pct, resets: w.resets, samples: w.samples ?? [], fiveHour: c.fiveHour ?? null, at: c.at ?? null, checked: true } : null;
+        return { claude, antigravity: agyReading(lim.antigravity) };
       }
     } catch {}
+    let antigravity = null;
+    try { antigravity = agyFromCache(await readTextFile(AGY_CACHE())); } catch {}
+    return { claude: await this.claudeFromFile(), antigravity };
+  }
+
+  // Claude's reading from the statusline's file alone, and the file's age.
+  async claudeFromFile() {
     let reading, at = null;
     try { reading = fromCache(await readTextFile(CACHE())); } catch {}
     if (!reading) return null;
@@ -249,7 +286,7 @@ export default class Glance {
           });
         row.child(h_flex().w(width < 210 ? 62 : 74).flex_none().gap(5).items_center()
           .child(agentIcon(x.agent, 12))
-          .child(div().text_size(11.5).text_color(x.old ? t.dim : t.muted).child(x.label)))
+          .child(div().min_w(0).truncate().text_size(11.5).text_color(x.old ? t.dim : t.muted).child(x.label)))
           .child(div().flex_1().min_w(0).child(this.track(t, x, 4, 8)))
           .child(div().w(32).flex_none().text_right().font_family(mono).text_size(12).font_semibold().text_color(x.old ? t.dim : t.foreground).child(`${x.pct}%`));
         el.child(row);

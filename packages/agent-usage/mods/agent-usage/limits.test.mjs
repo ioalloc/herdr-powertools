@@ -140,6 +140,50 @@ test('each widget row speaks for its own most urgent window', () => {
   assert.deepEqual(claudeFive.map((r) => [r.agent, r.label, r.weekly]), [['claude', 'Claude 5h', false]]);
 });
 
+test('Antigravity\'s row: its most urgent window of either group, named by the group', () => {
+  const week = (pct) => ({ pct, resets, at: now, samples: [] });
+  const agy = (groups, at = now) => ({ at, groups });
+  // Gemini's week alone: one row, the group's name, after Claude's and Codex's.
+  const rows = L.widgetRows({ claude: week(20), codex: { week: week(10) }, antigravity: agy({ gemini: { week: week(30), fiveHour: null } }) }, now);
+  assert.deepEqual(rows.map((r) => [r.agent, r.label, r.weekly]), [['claude', 'Claude', true], ['codex', 'Codex', true], ['antigravity', 'Gemini', true]]);
+  assert.equal(L.widgetForecast(rows, null).words, 'all will last');
+  // The Claude/GPT group's five hours nearly out: that is the row.
+  const five = { pct: 96, resets: now + 2 * H };
+  const tight = L.widgetRows({ antigravity: agy({ gemini: { week: week(30), fiveHour: null }, '3p': { week: week(5), fiveHour: five } }) }, now);
+  assert.deepEqual(tight.map((r) => [r.label, r.weekly, r.pct]), [['Claude/GPT 5h', false, 96]]);
+  // Its weekly burst is that week's own: a rise over the last hour of Gemini's.
+  const rising = L.widgetRows({ antigravity: agy({ gemini: { week: { ...week(70), samples: [[now - H, 60]] }, fiveHour: null } }) }, now);
+  assert.equal(rising[0].rate, '10%/h');
+  // A reading of its statusline's file over six hours old says its time.
+  assert.match(L.widgetRows({ antigravity: agy({ gemini: { week: week(30), fiveHour: null } }, now - 7 * H) }, now)[0].words, /^as of /);
+  // A group not started has no window.
+  assert.deepEqual(L.widgetRows({ antigravity: agy({ '3p': { week: { pct: 0, resets: null, samples: [] }, fiveHour: { pct: 0, resets: null } } }) }, now), []);
+});
+
+test('Antigravity\'s reading: from the collector, or its statusline\'s file alone', () => {
+  const lim = { at: now, groups: {
+    gemini: { week: { pct: 30, resets, samples: [[now - H, 20]], trail: [[now - H, 20]], restarts: [] }, fiveHour: { pct: 4, resets: now + H }, weeks: [] },
+    '3p': { week: { pct: 0, resets: null, samples: [], trail: [], restarts: [] }, fiveHour: null, weeks: [] },
+  } };
+  const r = L.agyReading(lim);
+  assert.deepEqual(r, { at: now, groups: {
+    gemini: { week: { pct: 30, resets, samples: [[now - H, 20]], at: now }, fiveHour: { pct: 4, resets: now + H } },
+    '3p': { week: { pct: 0, resets: null, samples: [], at: now }, fiveHour: null },
+  } });
+  assert.equal(L.agyReading(null), null);
+  const file = JSON.stringify({ v: 1, at: now, buckets: {
+    'gemini-weekly': { window: 'weekly', pct: 30, resets, samples: [[now - H, 20]], seen: { 1: [30, now] } },
+    'gemini-5h': { window: '5h', pct: 4, resets: now + H, samples: [], seen: {} },
+    '3p-weekly': { window: 'weekly', pct: 0, resets: null, samples: [], seen: {} },
+  } });
+  assert.deepEqual(L.agyFromCache(file), { at: now, groups: {
+    gemini: { week: { pct: 30, resets, samples: [[now - H, 20]], at: now }, fiveHour: { pct: 4, resets: now + H } },
+    '3p': { week: { pct: 0, resets: null, samples: [], at: now }, fiveHour: null },
+  } });
+  assert.equal(L.agyFromCache('{"v":2,"buckets":{}}'), null);
+  assert.equal(L.agyFromCache('not json'), null);
+});
+
 test('the shared widget note previews either agent and restores its default on exit', () => {
   const week = (pct) => ({ pct, resets, at: now });
   const dry = L.widgetRows({ claude: week(100), codex: { week: week(20) } }, now);

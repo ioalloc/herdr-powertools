@@ -1,4 +1,5 @@
-// collect.mjs: token usage of Claude Code and Codex on this machine, as one JSON document.
+// collect.mjs: token usage of Claude Code and Codex on this machine, and the limits of Claude,
+// Codex and Antigravity, as one JSON document.
 //
 //   node collect.mjs [flags]
 //   node --input-type=module -e "$(cat collect.mjs)" -- [flags]
@@ -12,13 +13,13 @@
 //   --no-devcontainers  skip Docker and show only host usage, without removing container history
 //   --docker-timeout <ms>  how long docker may take to answer (default 3000; a copy gets 10 times that)
 //   --pretty        indent the JSON
-//   --limits        only Claude's limits (the statusline's file and limits.json): the sidebar
-//                   widget's poll, which must cost no more than that
+//   --limits        only the limits statuslines write, Claude's and Antigravity's (their files and
+//                   limits.json): the sidebar widget's poll, which must cost no more than that
 //
 // Node >= 18, no dependencies. Prints one JSON document on stdout; errors go to
 // stderr with exit code 1. Missing sources are empty parts, never errors.
 //
-// The document (v3):
+// The document (v4: v3 and limits.antigravity):
 //   rows      one per local day (and hour, for the last HOURLY_DAYS), agent, place, project, model
 //             and subagent flag: replies (n), tokens (in: uncached input, out, cr: cache read, cw:
 //             cache write) and cost in USD. Claude's cost is Claude Code's own; Codex's is an
@@ -29,7 +30,9 @@
 //             (resets of the limit inside the window) and earlier weeks; codex: the newest
 //             rate_limits (primary, secondary, plan) and, for its weekly window, the reading, the
 //             hourly trail, recent samples and its restarts (week: { pct, resets, trail, samples, restarts },
-//             codexTrail) and the earlier weeks' peaks (weeks)
+//             codexTrail) and the earlier weeks' peaks (weeks); antigravity: the reading of its
+//             statusline's file (agyLimits), each group of models with its week (as believed,
+//             agyStep: its trail, samples and restarts), its five hours and its earlier weeks
 //   top       the TOP_MOST biggest sessions by tokens of the last TOP_DAYS, both agents
 //   recent    what each project spent in the last 60 and 15 minutes (replies, tokens, cost)
 //   older     Claude Code's own daily counts from before the first transcript
@@ -40,7 +43,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 
-const V = 3; // the document
+const V = 4; // the document
 const STATE_V = 1; // history.json and limits.json
 const TOP_DAYS = 31; // `top`: sessions whose last reply is this recent
 const TOP_MOST = 60;
@@ -1355,7 +1358,105 @@ function claudeWeek(l, limits) {
   return { key, changed };
 }
 
-const limitsState = (l) => ({ v: STATE_V, claudeWeeks: l.claudeWeeks ?? {}, claudeChecks: l.claudeChecks ?? {}, codexWeeks: l.codexWeeks ?? {} });
+// ---------------------------------------------------------------- Antigravity
+
+// Antigravity's limits, from the file its statusline writes (~/.gemini/antigravity-cli/statusline/
+// .usage-cache.json, v 1): a bucket for each window of each group of models, `<group>-weekly` and
+// `<group>-5h` (gemini; 3p, the Claude and GPT models), each { pct, resets: ms or null (not
+// started), samples: [[ms, %]] }. The statusline keeps each agy session's last reading and believes
+// one only when it moved, a reset of the limit included, so `pct` is what it believes.
+// → { at, groups: { <group>: { week, fiveHour, weeks } } } or null. `at` is when it was written.
+const AGY_GROUPS = ['gemini', '3p'];
+function agyLimits(home) {
+  const p = path.join(home, '.gemini', 'antigravity-cli', 'statusline', '.usage-cache.json');
+  let st;
+  try { st = fs.statSync(p); } catch { return null; }
+  const c = readJson(p);
+  if (!c || c.v !== 1 || !c.buckets || typeof c.buckets !== 'object') return null;
+  const at = Number.isFinite(c.at) ? c.at : Math.round(st.mtimeMs);
+  const reading = (b) => (b && typeof b === 'object' && Number.isFinite(b.pct) ? { pct: b.pct, resets: Number.isFinite(b.resets) ? b.resets : null } : null);
+  const groups = {};
+  for (const g of AGY_GROUPS) {
+    const wb = c.buckets[`${g}-weekly`];
+    const week = reading(wb), fiveHour = reading(c.buckets[`${g}-5h`]);
+    if (!week && !fiveHour) continue;
+    groups[g] = { week: week ? { ...week, samples: pairs(wb.samples), trail: [], restarts: [] } : null, fiveHour, weeks: [] };
+  }
+  return Object.keys(groups).length ? { at, groups } : null;
+}
+
+// One group's weekly window against its trail in limits.json. The statusline lowers its reading
+// only at a reset it saw, so a reading CHECK_POINTS or more under the believed one is a restart
+// at once, at the first of its samples at or under it (the statusline's samples start again at
+// the reset); else the reading only rises. prev: { trail, restarts } or null for no state;
+// obs: { at, pct, samples }. → { trail, restarts, pct, samples }, new: prev is left as it was.
+function agyStep(prev, obs) {
+  const trail = prev ? prev.trail.map((x) => [x[0], x[1]]) : [];
+  const restarts = prev ? prev.restarts.map((x) => [x[0], x[1]]) : [];
+  const last = trail[trail.length - 1];
+  let pct;
+  if (!last) {
+    if (prev) trail.push([obs.at, obs.pct]);
+    pct = obs.pct;
+  } else if (obs.pct <= last[1] - CHECK_POINTS) {
+    const first = obs.samples.find((x) => x[0] > last[0] && x[0] <= obs.at && x[1] <= obs.pct);
+    const at0 = Math.max(first ? first[0] : obs.at, last[0] + 1);
+    restarts.push([at0, last[1]]);
+    trail.push([at0, obs.pct]);
+    pct = obs.pct;
+  } else if (obs.pct > last[1] && obs.at > last[0]) {
+    trail.push([obs.at, obs.pct]);
+    pct = obs.pct;
+  } else pct = last[1];
+  // The samples after the last restart, none above the reading believed.
+  const cut = restarts.length ? restarts[restarts.length - 1][0] : -Infinity;
+  return { trail, restarts, pct, samples: obs.samples.filter((x) => x[0] >= cut && x[1] <= pct) };
+}
+
+// Resets this close are one window, as the statusline has it: it keeps a window's first reset,
+// and takes a reading's own at a reset it sees, which may have moved by a few seconds.
+const AGY_SAME_MS = 3600_000;
+
+// Each group's current window, agyStep against what limits.json keeps (agyWeeks, agyRestarts:
+// { <group>: { <resets>: [[ms, pct]] } }); sets the reading, its samples, trail, restarts and the
+// earlier weeks on `limits`. → whether limits.json changed
+function agyWeek(l, limits) {
+  const obj = (x) => (x && typeof x === 'object' ? x : {});
+  l.agyWeeks = obj(l.agyWeeks);
+  l.agyRestarts = obj(l.agyRestarts);
+  let changed = false;
+  for (const g of AGY_GROUPS) {
+    const weeks = (l.agyWeeks[g] = obj(l.agyWeeks[g]));
+    const rs = (l.agyRestarts[g] = obj(l.agyRestarts[g]));
+    const grp = limits.groups[g];
+    const w = grp?.week;
+    let key = null;
+    if (w && w.resets !== null) {
+      key = String(w.resets);
+      if (!(key in weeks)) {
+        const near = Object.keys(weeks).filter((k) => Math.abs(Number(k) - w.resets) <= AGY_SAME_MS).sort((a, b) => Number(b) - Number(a));
+        if (near.length) key = near[0];
+      }
+      const r = agyStep({ trail: pairs(weeks[key]), restarts: pairs(rs[key]) }, { at: limits.at, pct: w.pct, samples: w.samples });
+      if (JSON.stringify(r.trail) !== JSON.stringify(weeks[key])) { weeks[key] = r.trail; changed = true; }
+      if (r.restarts.length && JSON.stringify(r.restarts) !== JSON.stringify(rs[key])) { rs[key] = r.restarts; changed = true; }
+      Object.assign(w, r);
+    }
+    const keys = Object.keys(weeks).sort((a, b) => Number(a) - Number(b));
+    while (keys.length > TRAIL_WEEKS) { delete weeks[keys.shift()]; changed = true; }
+    for (const k of Object.keys(rs)) if (!(k in weeks)) { delete rs[k]; changed = true; }
+    if (grp) grp.weeks = earlierWeeks(weeks, key);
+    if (!Object.keys(weeks).length) delete l.agyWeeks[g];
+    if (!Object.keys(rs).length) delete l.agyRestarts[g];
+  }
+  return changed;
+}
+
+const limitsState = (l) => ({
+  v: STATE_V, claudeWeeks: l.claudeWeeks ?? {}, claudeChecks: l.claudeChecks ?? {}, codexWeeks: l.codexWeeks ?? {},
+  ...(l.agyWeeks && Object.keys(l.agyWeeks).length ? { agyWeeks: l.agyWeeks } : {}),
+  ...(l.agyRestarts && Object.keys(l.agyRestarts).length ? { agyRestarts: l.agyRestarts } : {}),
+});
 
 function sleep(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 
@@ -1400,7 +1501,7 @@ function readState(file, empty) {
 const bigger = (a, b) => a.n > b.n || (a.n === b.n && a.in + a.out + a.cr + a.cw > b.in + b.out + b.cr + b.cw);
 
 // Merges settled days into history and returns rows and sessions to show.
-function history(stateDir, res, limits, codex, now) {
+function history(stateDir, res, limits, codex, agy, now) {
   const settled = dayShift(res.today, -SETTLED_DAYS);
   const daily = new Map();
   for (const r of res.rows) {
@@ -1461,6 +1562,7 @@ function history(stateDir, res, limits, codex, now) {
       key = r.key;
       if (r.changed) lchanged = true;
     }
+    if (agy && agyWeek(l, agy)) lchanged = true;
     l.codexWeeks = xweeks;
     if (lchanged || ((key !== null || xkey !== null) && !exists(lfile))) writeAtomic(lfile, limitsState(l));
   });
@@ -1486,17 +1588,20 @@ async function main(argv) {
   const now = opt.now ?? Date.now();
   const stateDir = opt.state === null ? null : opt.state ? path.resolve(opt.state) : path.join(home, '.local', 'state', 'herdr-usage');
 
-  // The sidebar widget's poll: Claude's reading by the same rule as a collection's, from the
-  // statusline's file and limits.json alone.
+  // The sidebar widget's poll: Claude's and Antigravity's readings by the same rules as a
+  // collection's, from their statuslines' files and limits.json alone.
   if (opt.limits) {
     const limits = claudeLimits(home);
-    if (limits && stateDir) {
+    const agy = agyLimits(home);
+    if ((limits || agy) && stateDir) {
       try {
         fs.mkdirSync(stateDir, { recursive: true });
         withLock(stateDir, () => {
           const lfile = path.join(stateDir, 'limits.json');
           const l = readState(lfile, () => ({ v: STATE_V, claudeWeeks: {}, codexWeeks: {} }));
-          const { key, changed } = claudeWeek(l, limits);
+          let key = null, changed = false;
+          if (limits) ({ key, changed } = claudeWeek(l, limits));
+          if (agy && agyWeek(l, agy)) changed = true;
           if (changed || (key !== null && !exists(lfile))) writeAtomic(lfile, limitsState(l));
         });
       } catch (e) {
@@ -1504,7 +1609,7 @@ async function main(argv) {
       }
     }
     if (limits) delete limits.obs;
-    process.stdout.write(JSON.stringify({ v: V, at: now, limits: { claude: limits } }, null, opt.pretty ? 1 : 0) + '\n');
+    process.stdout.write(JSON.stringify({ v: V, at: now, limits: { claude: limits, antigravity: agy } }, null, opt.pretty ? 1 : 0) + '\n');
     return;
   }
 
@@ -1545,12 +1650,13 @@ async function main(argv) {
 
   const res = finish(col, sources, home, now);
   const limits = claudeLimits(home);
+  const agy = agyLimits(home);
   const codex = res.codexLimits;
   if (codex) codex.weeks = earlierCodexWeeks(Object.fromEntries(res.codexWindows.slice(-TRAIL_WEEKS).map((w) => [String(w.resets), w.trail])), codex.week ? String(res.codexWindows.find((w) => w.current).resets) : null);
   let rows = res.rows;
   let sessions = res.sessions;
   if (stateDir) {
-    try { ({ rows, sessions } = history(stateDir, res, limits, codex, now)); } catch (e) {
+    try { ({ rows, sessions } = history(stateDir, res, limits, codex, agy, now)); } catch (e) {
       process.stderr.write(`collect: history not kept: ${e.message}\n`);
     }
   }
@@ -1595,7 +1701,7 @@ async function main(argv) {
       // "ok", "absent" (no docker on PATH), "timeout", or the first line of docker's error
       ...(dk ? { docker: dk.status, dockerMs: dk.ms } : {}),
     },
-    limits: { claude: limits, codex },
+    limits: { claude: limits, codex, antigravity: agy },
     rows,
     sessions,
     older,

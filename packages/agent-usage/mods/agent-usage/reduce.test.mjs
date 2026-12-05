@@ -90,6 +90,26 @@ test('the limits under a week, in the agents\' order, each with its weekly limit
   ]);
 });
 
+test('Antigravity: each group of models a weekly limit of its own, its five hours named by it', () => {
+  const agy = { at: now - 60_000, groups: {
+    gemini: { week: { pct: 30, resets, samples: [], trail: [[now - 2 * H, 20]], restarts: [] }, fiveHour: { pct: 12, resets: now + H }, weeks: [{ resets: resets - 7 * 86_400_000, peak: 64 }] },
+    '3p': { week: { pct: 0, resets: null, samples: [], trail: [], restarts: [] }, fiveHour: { pct: 0, resets: null }, weeks: [] },
+  } };
+  const d = prepare([{ machine: null, doc: { ...here, limits: { ...here.limits, antigravity: agy } } }], now);
+  const g = weekView(d, now, 'agy-gemini');
+  assert.deepEqual([g.limit, g.agent, g.none, g.pct, g.at], ['agy-gemini', 'antigravity', false, 30, now - 60_000]);
+  assert.deepEqual(g.earlier, [{ resets: resets - 7 * 86_400_000, peak: 64 }]);
+  // No rows of its own yet: the line passes through its readings, all of it "other".
+  assert.deepEqual([g.top, g.cost], [[], 0]);
+  // A group whose window has not started has no reading.
+  assert.equal(weekView(d, now, 'agy-3p').none, true);
+  assert.deepEqual(shortWindows(d).filter((x) => x.agent === 'antigravity'), [
+    { id: 'agy-gemini-300', agent: 'antigravity', limit: 'agy-gemini', pct: 12, resets: now + H, windowMs: 5 * H },
+  ]);
+  // Without Antigravity's limits, its limits have none.
+  assert.equal(weekView(data, now, 'agy-gemini').none, true);
+});
+
 test('no reading: the week says so and still ranks its projects', () => {
   const w = weekView({ ...data, limits: { ...data.limits, claude: null } }, now);
   assert.equal(w.none, true);
@@ -114,7 +134,8 @@ test('ranges: tokens, dollars, filter, machines, models, subagents', () => {
   assert.equal(rangeView(data, 'day', null, now, claims).biggest.length, 1);
   assert.equal(rangeView(data, 'week', '\n/fixtures/u/b', now, claims).biggest.length, 1);
   const [cg, xg] = week.models;
-  assert.deepEqual(week.models.map((g) => g.agent), ['claude', 'codex']);
+  assert.deepEqual(week.models.map((g) => g.agent), ['claude', 'codex', 'antigravity']);
+  assert.deepEqual(week.models[2], { agent: 'antigravity', T: 0, cost: 0, est: 0, list: [] });
   assert.deepEqual([cg.T, xg.T, cg.cost], [600, 70, 60]);
   assert.equal(xg.list[0].name, 'GPT-5.1 Codex Mini');
   assert.equal(xg.list[0].priced, false);
@@ -303,7 +324,7 @@ test('tokens: input, output, cache write, cache read, for the range, a bar, a pr
   const d = prepare([{ machine: null, doc }], now);
   const v = rangeView(d, 'week', null, now, []);
   assert.deepEqual(v.tokens, [15, 26, 30, 470]);
-  assert.deepEqual(v.models.map((g) => g.T), [460, 81]);
+  assert.deepEqual(v.models.map((g) => g.T), [460, 81, 0]);
   assert.deepEqual(v.bars[6].tok, [15, 26, 30, 470]);
   assert.deepEqual(v.projects.find((p) => p.key === '\n/fixtures/u/b').tok, [5, 6, 0, 70]);
   assert.deepEqual(rangeView(d, 'week', '\n/fixtures/u/a', now, []).tokens, [10, 20, 30, 400]);

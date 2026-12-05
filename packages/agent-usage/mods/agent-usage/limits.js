@@ -10,7 +10,7 @@
 //   short()      the sidebar widget's few words
 
 import { pace, verdict as gauge, burn, BURN_KEEP_MS, usableMsBetween, formatBudget, formatRate, WEEK_MS, HOUR_MS, USABLE_DAY_MS, localMidnight } from "./pace.js";
-import { AGENTS } from "./agents.js";
+import { AGENTS, LIMITS } from "./agents.js";
 
 const DAY_MS = 86_400_000;
 export const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -240,14 +240,58 @@ export function short(b, now) {
   return `heading for ${Math.round(p?.projected ?? b.pct)}%`;
 }
 
-// An agent's windows in the widget, its week first: [reading, window ms]. A reading is the
-// shape glance.js keeps for that agent: Claude's is its week, with `fiveHour`; Codex's is
-// { week, short }.
+// An agent's windows in the widget: [reading, window ms, name or none for the agent's]. A reading
+// is the shape glance.js keeps for that agent: Claude's is its week, with `fiveHour`; Codex's is
+// { week, short }; one whose limits are by group of models (Antigravity's) is { at, groups:
+// { <group>: { week, fiveHour } } }, each group named by its weekly limit (agents.js LIMITS).
+const groupsOf = (agent) => LIMITS.filter((l) => l.agent === agent && l.group);
+const byGroup = (agent) => (r) => groupsOf(agent).flatMap((l) => {
+  const g = r?.groups?.[l.group];
+  return [[g?.week, WEEK_MS, l.name], [g?.fiveHour, 5 * HOUR_MS, l.name]];
+});
 const WIDGET_WINDOWS = {
   claude: (r) => [[r, WEEK_MS], [r?.fiveHour, 5 * HOUR_MS]],
   codex: (r) => [[r?.week, WEEK_MS], [r?.short, r?.short?.windowMs]],
+  antigravity: byGroup("antigravity"),
 };
 const windowsOf = (agent, r) => (r ? (WIDGET_WINDOWS[agent]?.(r) ?? []) : []);
+
+// Antigravity's reading for the widget, from the collector's `limits.antigravity` (`--limits`, a
+// collection): each group's week carries the time of the reading, for burn(). null without one.
+export function agyReading(lim) {
+  if (!lim || typeof lim !== "object" || !lim.groups || typeof lim.groups !== "object") return null;
+  const at = Number.isFinite(lim.at) ? lim.at : null;
+  const groups = {};
+  for (const l of groupsOf("antigravity")) {
+    const g = lim.groups[l.group];
+    if (!g || typeof g !== "object") continue;
+    const w = g.week && Number.isFinite(g.week.pct) ? g.week : null;
+    groups[l.group] = {
+      week: w ? { pct: w.pct, resets: Number.isFinite(w.resets) ? w.resets : null, samples: Array.isArray(w.samples) ? w.samples : [], at } : null,
+      fiveHour: g.fiveHour && Number.isFinite(g.fiveHour.pct) ? { pct: g.fiveHour.pct, resets: Number.isFinite(g.fiveHour.resets) ? g.fiveHour.resets : null } : null,
+    };
+  }
+  return Object.keys(groups).length ? { at, groups } : null;
+}
+
+// Antigravity's reading from its statusline's file alone (v 1: { at, buckets: { <group>-weekly,
+// <group>-5h } }), as collect.mjs reads it without a state folder: the widget's fallback when
+// node can't run the collector's limits step.
+export function agyFromCache(text) {
+  let c;
+  try { c = JSON.parse(text); } catch { return null; }
+  if (!c || c.v !== 1 || !c.buckets || typeof c.buckets !== "object") return null;
+  const rd = (b) => (b && typeof b === "object" && Number.isFinite(b.pct) ? { pct: b.pct, resets: Number.isFinite(b.resets) ? b.resets : null } : null);
+  const groups = {};
+  for (const l of groupsOf("antigravity")) {
+    const wb = c.buckets[`${l.group}-weekly`];
+    const week = rd(wb), fiveHour = rd(c.buckets[`${l.group}-5h`]);
+    if (!week && !fiveHour) continue;
+    const samples = Array.isArray(wb?.samples) ? wb.samples.filter((s) => Array.isArray(s) && Number.isFinite(s[0]) && Number.isFinite(s[1])) : [];
+    groups[l.group] = { week: week ? { ...week, samples } : null, fiveHour };
+  }
+  return agyReading({ at: c.at, groups });
+}
 
 // One forecast per agent in sidebar order (agents.js), each for that agent's most urgent window.
 // `readings`: { <agent>: its reading } (WIDGET_WINDOWS). A reading from a statusline's file
@@ -255,9 +299,9 @@ const windowsOf = (agent, r) => (r ? (WIDGET_WINDOWS[agent]?.(r) ?? []) : []);
 export function widgetRows(readings, now) {
   const blocks = [];
   for (const a of AGENTS) {
-    for (const [x, windowMs] of windowsOf(a.id, readings?.[a.id])) {
+    for (const [x, windowMs, name = a.name] of windowsOf(a.id, readings?.[a.id])) {
       const b = x && windowMs ? limitBlock(x.pct, x.resets, windowMs, now) : null;
-      if (b) blocks.push({ agent: a.id, label: windowMs === WEEK_MS ? a.name : `${a.name} ${dur(windowMs)}`, weekly: windowMs === WEEK_MS, b });
+      if (b) blocks.push({ agent: a.id, label: windowMs === WEEK_MS ? name : `${name} ${dur(windowMs)}`, weekly: windowMs === WEEK_MS, x, b });
     }
   }
   const ranked = byDanger(blocks, (x) => x.b);
@@ -265,11 +309,11 @@ export function widgetRows(readings, now) {
   for (const a of AGENTS) {
     const worst = ranked.find((x) => x.agent === a.id);
     if (!worst) continue;
-    const { label, weekly, b } = worst;
+    const { label, weekly, x, b } = worst;
     const r = readings[a.id];
     const stale = a.cache && r?.at != null && now - r.at > 6 * HOUR_MS;
-    const week = windowsOf(a.id, r)[0]?.[0];
-    const bu = weekly && !stale ? burn(week, week.at ?? now, now) : null;
+    // The week's recent pace, when the row is a week's.
+    const bu = weekly && !stale ? burn(x, x.at ?? now, now) : null;
     const words = stale ? `as of ${WEEKDAYS[new Date(r.at).getDay()]} ${clock(r.at)}` : short(b, now);
     rows.push({ agent: a.id, label, weekly, primary: worst === ranked[0], pct: Math.round(b.pct), even: Math.round(b.even * 2) / 2,
       level: b.level, old: stale, words, rate: bu ? `${formatRate(bu.perHour)}%/h` : null });

@@ -24,7 +24,7 @@
 // snapshot shown at the next open.
 
 import { pace, verdict, burn, evenAt, bends, usableMsBetween, WEEK_MS, HOUR_MS } from "./pace.js";
-import { AGENTS, LIMITS, agentOf, agentId, limitOf } from "./agents.js";
+import { AGENTS, LIMITS, agentOf, agentId, limitOf, limitSource } from "./agents.js";
 
 export const DAY_MS = 86_400_000;
 // Colored projects of a weekly limit: the rest are one band.
@@ -261,7 +261,7 @@ function rank(rows, w) {
 // One weekly limit (`id`: an agents.js LIMITS id), at `now`. `agent` is whose rows weigh on it.
 export function weekView(data, now, id) {
   const { id: limit, agent } = limitOf(id);
-  const lim = data.limits?.[agent] ?? null;
+  const lim = limitSource(data.limits, limit);
   const week = lim?.week;
   const earlier = (Array.isArray(lim?.weeks) ? lim.weeks : [])
     .filter((w) => w && typeof w.peak === "number" && (!week?.resets || w.resets < week.resets - 3 * HOUR_MS))
@@ -374,21 +374,28 @@ export function weekView(data, now, id) {
   };
 }
 
-// The limits shorter than a week, in the agents' order: the statusline's five hours (`fiveHour`)
-// and the windows of rate_limits under a week (`primary`, `secondary`). `limit` is the weekly
-// limit of the same agent, the one a click on its ruler shows.
+// The limits shorter than a week, in the agents' order: a statusline's five hours (`fiveHour`,
+// of each group for an agent whose limits are by group) and the windows of rate_limits under a
+// week (`primary`, `secondary`). `limit` is the weekly limit of the same agent (or group), the one
+// a click on its ruler shows and whose name it takes. `id`: the agent's, or a group's limit id,
+// and the minutes.
 // → [{ id, agent, limit, pct, resets, windowMs }]
 export function shortWindows(data) {
   const out = [];
   for (const a of AGENTS) {
     const l = data.limits?.[a.id];
     if (!l) continue;
-    const limit = LIMITS.find((x) => x.agent === a.id)?.id ?? null;
-    const add = (pct, resets, windowMs) => {
-      if (pct != null && resets && windowMs) out.push({ id: `${a.id}-${Math.round(windowMs / 60_000)}`, agent: a.id, limit, pct, resets, windowMs });
+    const own = LIMITS.filter((x) => x.agent === a.id);
+    const add = (name, limit, pct, resets, windowMs) => {
+      if (pct != null && resets && windowMs) out.push({ id: `${name}-${Math.round(windowMs / 60_000)}`, agent: a.id, limit, pct, resets, windowMs });
     };
-    if (l.fiveHour) add(l.fiveHour.pct, l.fiveHour.resets, 5 * HOUR_MS);
-    for (const x of [l.primary, l.secondary]) if (x && x.windowMinutes && x.windowMinutes < 10080) add(x.pct, x.resets, x.windowMinutes * 60_000);
+    if (own.some((x) => x.group)) {
+      for (const x of own) { const f = l.groups?.[x.group]?.fiveHour; if (f) add(x.id, x.id, f.pct, f.resets, 5 * HOUR_MS); }
+      continue;
+    }
+    const limit = own[0]?.id ?? null;
+    if (l.fiveHour) add(a.id, limit, l.fiveHour.pct, l.fiveHour.resets, 5 * HOUR_MS);
+    for (const x of [l.primary, l.secondary]) if (x && x.windowMinutes && x.windowMinutes < 10080) add(a.id, limit, x.pct, x.resets, x.windowMinutes * 60_000);
   }
   return out;
 }

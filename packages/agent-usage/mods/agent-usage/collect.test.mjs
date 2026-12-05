@@ -353,7 +353,8 @@ test('ripgrep, plain Node, no rg on PATH and the -e form give the same document'
 });
 
 test('document shape', () => {
-  assert.equal(base.v, 3);
+  assert.equal(base.v, 4);
+  assert.equal(base.limits.antigravity, null); // no Antigravity statusline in this home
   assert.equal(base.at, NOW);
   assert.equal(base.tz, TZ);
   assert.equal(base.took.bad, 2);
@@ -479,7 +480,7 @@ test('an empty home is an empty document, not an error', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-empty-'));
   for (const mode of ['file', 'norg']) {
     const d = run(home, [], mode);
-    assert.deepEqual([d.rows, d.sessions, d.limits, d.older, d.top, d.punch, d.punchDays, d.recent, d.took.docker], [[], [], { claude: null, codex: null }, { activity: [], tokens: [] }, [], [], 0, [], 'ok']);
+    assert.deepEqual([d.rows, d.sessions, d.limits, d.older, d.top, d.punch, d.punchDays, d.recent, d.took.docker], [[], [], { claude: null, codex: null, antigravity: null }, { activity: [], tokens: [] }, [], [], 0, [], 'ok']);
   }
   assert.ok(fs.existsSync(path.join(home, '.local', 'state', 'herdr-usage', 'history.json')));
 });
@@ -679,6 +680,84 @@ test('Claude without a state folder: the highest of the window, as before', () =
   // With each session's last reading kept, the statusline's peak, whatever the last writer said.
   writeCache(h.cache, T, 96, 71, [], { a: [71, T] });
   assert.equal(run(h.home, ['--limits', '--no-state']).limits.claude.week.pct, 71);
+});
+
+// Antigravity's statusline file, written at `at`: each bucket as its statusline believes it.
+function writeAgy(home, at, buckets) {
+  put(path.join(home, '.gemini', 'antigravity-cli', 'statusline', '.usage-cache.json'), JSON.stringify({ v: 1, at, buckets }));
+}
+const AGY_RESETS = Date.parse('2026-11-29T05:00:00.000Z');
+const agyWeekly = (pct, samples = []) => ({ window: 'weekly', pct, resets: pct > 0 ? AGY_RESETS : null, samples, seen: {} });
+
+test('Antigravity: each group of models its own limit, a reset its statusline saw believed at once', () => {
+  const h = makeHome();
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-state-'));
+  const at = (min, buckets) => { writeAgy(h.home, T + min * MIN, buckets); return run(h.home, ['--limits', '--state', state]).limits.antigravity; };
+  let a = at(0, {
+    'gemini-weekly': agyWeekly(20, [[T, 20]]), 'gemini-5h': { window: '5h', pct: 4, resets: T + 180 * MIN, samples: [], seen: {} },
+    '3p-weekly': agyWeekly(0), '3p-5h': { window: '5h', pct: 0, resets: null, samples: [], seen: {} },
+  });
+  assert.equal(a.at, T);
+  assert.deepEqual(a.groups.gemini, {
+    week: { pct: 20, resets: AGY_RESETS, samples: [[T, 20]], trail: [[T, 20]], restarts: [] },
+    fiveHour: { pct: 4, resets: T + 180 * MIN }, weeks: [],
+  });
+  // A group whose window has not started: a reading without a reset, and no trail.
+  assert.deepEqual(a.groups['3p'], { week: { pct: 0, resets: null, samples: [], trail: [], restarts: [] }, fiveHour: { pct: 0, resets: null }, weeks: [] });
+  // A rise is kept; a reading under by fewer than 3 points is noise.
+  assert.equal(at(30, { 'gemini-weekly': agyWeekly(25) }).groups.gemini.week.pct, 25);
+  assert.equal(at(40, { 'gemini-weekly': agyWeekly(24) }).groups.gemini.week.pct, 25);
+  // The statusline saw a reset: its reading falls, its samples start again there. Believed at once.
+  const after = [[T + 55 * MIN, 5], [T + 60 * MIN, 5]];
+  a = at(60, { 'gemini-weekly': agyWeekly(5, [[T + 20 * MIN, 25], ...after]) });
+  assert.deepEqual(a.groups.gemini.week, {
+    pct: 5, resets: AGY_RESETS, samples: after, restarts: [[T + 55 * MIN, 25]],
+    trail: [[T, 20], [T + 30 * MIN, 25], [T + 55 * MIN, 5]],
+  });
+  // A collection believes the same, from what limits.json keeps.
+  const d = run(h.home, ['--state', state]).limits.antigravity;
+  assert.deepEqual([d.groups.gemini.week.pct, d.groups.gemini.week.restarts], [5, [[T + 55 * MIN, 25]]]);
+  const l = JSON.parse(fs.readFileSync(path.join(state, 'limits.json'), 'utf8'));
+  assert.deepEqual(l.agyRestarts, { gemini: { [AGY_RESETS]: [[T + 55 * MIN, 25]] } });
+  assert.deepEqual(Object.keys(l.agyWeeks), ['gemini']);
+  // Without a state folder: the reading as the statusline believes it.
+  writeAgy(h.home, T, { 'gemini-weekly': agyWeekly(3) });
+  assert.deepEqual(run(h.home, ['--limits', '--no-state']).limits.antigravity.groups.gemini.week.trail, []);
+});
+
+test('Antigravity: a reset whose time moved a few seconds is a restart of its window, a later week a window of its own', () => {
+  const h = makeHome();
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-state-'));
+  const at = (min, pct, resets) => {
+    writeAgy(h.home, T + min * MIN, { 'gemini-weekly': { window: 'weekly', pct, resets, samples: [[T + min * MIN, pct]], seen: {} } });
+    return run(h.home, ['--limits', '--state', state]).limits.antigravity.groups.gemini;
+  };
+  at(0, 40, AGY_RESETS);
+  const g = at(30, 6, AGY_RESETS + 7000);
+  assert.deepEqual([g.week.pct, g.week.resets, g.week.restarts, g.weeks], [6, AGY_RESETS + 7000, [[T + 30 * MIN, 40]], []]);
+  const l = JSON.parse(fs.readFileSync(path.join(state, 'limits.json'), 'utf8'));
+  assert.deepEqual(Object.keys(l.agyWeeks.gemini), [String(AGY_RESETS)]);
+  // The next week: the one before is an earlier week, at its peak.
+  const next = at(60, 2, AGY_RESETS + 7 * 86400000);
+  assert.deepEqual([next.week.restarts, next.weeks], [[], [{ resets: AGY_RESETS, peak: 40 }]]);
+});
+
+test('Antigravity: earlier weeks of each group, newest first; a home without its statusline has none', () => {
+  const h = makeHome();
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-state-'));
+  const week = 7 * 86400000;
+  fs.writeFileSync(path.join(state, 'limits.json'), JSON.stringify({ v: 1, claudeWeeks: {}, codexWeeks: {}, agyWeeks: {
+    gemini: { [AGY_RESETS - 2 * week]: [[1, 10], [2, 60]], [AGY_RESETS - week]: [[3, 30]] },
+    '3p': { [AGY_RESETS - week]: [[4, 12]] },
+  } }));
+  assert.equal(run(h.home, ['--state', state]).limits.antigravity, null);
+  writeAgy(h.home, T, { 'gemini-weekly': agyWeekly(8), '3p-weekly': agyWeekly(0) });
+  const d = run(h.home, ['--state', state]).limits.antigravity;
+  assert.deepEqual(d.groups.gemini.weeks, [{ resets: AGY_RESETS - week, peak: 30 }, { resets: AGY_RESETS - 2 * week, peak: 60 }]);
+  assert.deepEqual(d.groups['3p'].weeks, [{ resets: AGY_RESETS - week, peak: 12 }]);
+  // The current window is kept beside the earlier ones.
+  const l = JSON.parse(fs.readFileSync(path.join(state, 'limits.json'), 'utf8'));
+  assert.deepEqual(Object.keys(l.agyWeeks.gemini).sort(), [AGY_RESETS - 2 * week, AGY_RESETS - week, AGY_RESETS].map(String));
 });
 
 test('past weeks of the limit, newest first, the current one left out', () => {
